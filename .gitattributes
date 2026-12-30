@@ -12,6 +12,11 @@ tools/blender-character/clothing/everyday-v1/coverage.json -text
 # These accepted source hashes were recorded with CRLF bytes. Preserve those
 # checkout bytes on every platform without weakening byte-level provenance.
 tools/blender-character/author_everyday_outfit.py text eol=crlf
+tools/blender-character/animations/golden-bow-v1/author.py text eol=crlf
+tools/blender-character/animations/golden-bow-v1/export.py text eol=crlf
+tools/blender-character/animations/golden-movement-v1/author.py text eol=crlf
+tools/blender-character/animations/golden-sword-v1/author.py text eol=crlf
+tools/blender-character/animations/golden-sword-v1/export.py text eol=crlf
 tools/blender-character/clothing/everyday-v1/PROVENANCE.txt text eol=crlf
 public/assets/source/quaternius/License_Standard.txt text eol=crlf
 # The world-kit manifest records this authoring source's SHA-256.
