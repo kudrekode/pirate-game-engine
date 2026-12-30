@@ -1,11 +1,11 @@
+import { editorUuid } from "../../lib/editorUuid";
 import type {
 	DialogueChoice,
 	DialogueDefinition,
 	DialogueNode,
 } from "../../types/game";
 
-export const makeDialogueId = (prefix: string) =>
-	`${prefix}_${crypto.randomUUID()}`;
+export const makeDialogueId = (prefix: string) => `${prefix}_${editorUuid()}`;
 export const nodeTitle = (node: DialogueNode) =>
 	`${node.type}: ${(node.text || node.id).slice(0, 34)}`;
 export function makeNode(type: DialogueNode["type"]): DialogueNode {
@@ -98,9 +98,12 @@ export function removeDialogueNode(
 		...(dialogue.editorLayout ? { editorLayout: { nodes: positions } } : {}),
 	};
 }
-export function duplicateDialogueNode(node: DialogueNode): DialogueNode {
+export function duplicateDialogueNode(
+	node: DialogueNode,
+	id = makeDialogueId("node"),
+): DialogueNode {
 	const copy = structuredClone(node);
-	copy.id = makeDialogueId("node");
+	copy.id = id;
 	if (copy.type === "choice")
 		copy.choices = copy.choices.map((choice) => ({
 			...choice,
@@ -125,8 +128,7 @@ export function duplicateDialogue(
 		name: `${dialogue.name} copy`,
 		startNodeId: ids.get(dialogue.startNodeId) ?? dialogue.startNodeId,
 		nodes: dialogue.nodes.map((node) => {
-			const copy = duplicateDialogueNode(node);
-			copy.id = ids.get(node.id)!;
+			const copy = duplicateDialogueNode(node, ids.get(node.id));
 			if (copy.type === "text" && node.type === "text")
 				copy.nextNodeId = ids.get(node.nextNodeId ?? "") ?? node.nextNodeId;
 			if (copy.type === "choice" && node.type === "choice")
@@ -141,9 +143,12 @@ export function duplicateDialogue(
 			? {
 					editorLayout: {
 						nodes: Object.fromEntries(
-							Object.entries(dialogue.editorLayout.nodes)
-								.filter(([key]) => ids.has(key))
-								.map(([key, value]) => [ids.get(key)!, { ...value }]),
+							Object.entries(dialogue.editorLayout.nodes).flatMap(
+								([key, value]) => {
+									const copiedId = ids.get(key);
+									return copiedId ? [[copiedId, { ...value }]] : [];
+								},
+							),
 						),
 					},
 				}

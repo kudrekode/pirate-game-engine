@@ -22,6 +22,60 @@ import {
 
 describe("shared Three asset preview", () => {
 	test.each([
+		"evicted",
+		"timed out",
+	])("disposes a late %s load without replacing the retried asset", async (reason) => {
+		vi.useFakeTimers();
+		const definition = {
+			id: "late",
+			name: "Late",
+			kind: "glb" as const,
+			url: "/late.glb",
+		};
+		const old = new THREE.Mesh(
+			new THREE.BoxGeometry(),
+			new THREE.MeshStandardMaterial({ map: new THREE.Texture() }),
+		);
+		const fresh = new THREE.Mesh(
+			new THREE.BoxGeometry(),
+			new THREE.MeshStandardMaterial(),
+		);
+		const geometry = vi.spyOn(old.geometry, "dispose"),
+			texture = vi.spyOn(old.material.map as THREE.Texture, "dispose");
+		const keep = vi.spyOn(fresh.geometry, "dispose");
+		let finish!: (value: { scene: THREE.Object3D }) => void;
+		const pending = new Promise<{ scene: THREE.Object3D }>((resolve) => {
+			finish = resolve;
+		});
+		const loadAsync = vi
+			.fn()
+			.mockReturnValueOnce(pending)
+			.mockResolvedValueOnce({ scene: fresh });
+		const restore = setThreeVisualAssetLoaderFactoryForTests(() => ({
+			loadAsync,
+		}));
+		try {
+			const notify = vi.fn();
+			requestThreeVisualAsset(definition, { onStateChange: notify });
+			await vi.advanceTimersByTimeAsync(0);
+			if (reason === "timed out") await vi.advanceTimersByTimeAsync(60_000);
+			disposeThreeVisualAssetCacheEntry(definition);
+			requestThreeVisualAsset(definition);
+			await vi.advanceTimersByTimeAsync(0);
+			finish({ scene: old });
+			await vi.advanceTimersByTimeAsync(0);
+			expect(notify).toHaveBeenCalledOnce();
+			expect(geometry).toHaveBeenCalledOnce();
+			expect(texture).toHaveBeenCalledOnce();
+			expect(keep).not.toHaveBeenCalled();
+			expect(requestThreeVisualAsset(definition).status).toBe("loaded");
+		} finally {
+			disposeThreeVisualAssetCacheEntry(definition);
+			restore();
+			vi.useRealTimers();
+		}
+	});
+	test.each([
 		["Golden", GOLDEN_REFERENCE_HUMANOID_ASSET, true],
 		["Patchbeard", { materialProfile: "standard" as const }, true],
 		["procedural", PROCEDURAL_MANNEQUIN_V0_ASSET, false],
@@ -149,12 +203,12 @@ describe("shared Three asset preview", () => {
 		expect(GOLDEN_REFERENCE_IDLE_BAKED_ASSET).toMatchObject({
 			animationOnly: true,
 			kind: "glb",
-			url: expect.stringMatching(/idle\.glb$/u),
+			url: expect.stringMatching(/idle\.clip\.glb$/u),
 		});
 		expect(GOLDEN_REFERENCE_WALK_BAKED_ASSET).toMatchObject({
 			animationOnly: true,
 			kind: "glb",
-			url: expect.stringMatching(/walk-in-place\.glb$/u),
+			url: expect.stringMatching(/walk-in-place\.clip\.glb$/u),
 		});
 	});
 

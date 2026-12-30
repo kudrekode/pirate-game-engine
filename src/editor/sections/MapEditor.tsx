@@ -1,3 +1,4 @@
+import { Box, Copy, Focus, Grid2X2, Redo2, Trash2, Undo2 } from "lucide-react";
 import {
 	type CSSProperties,
 	type PointerEvent,
@@ -6,6 +7,12 @@ import {
 	useRef,
 	useState,
 } from "react";
+import {
+	Button,
+	Input,
+	NativeSelect,
+	RangeInput,
+} from "@/components/ui/control";
 import { type AreaTemplateId, areaTemplates } from "../../data/areaTemplates";
 import {
 	getOverlayPreset,
@@ -18,6 +25,7 @@ import {
 import { resolveNPCInstance } from "../../runtime/npcResolver";
 import { useProjectStore } from "../../store/useProjectStore";
 import type {
+	EditorSelection,
 	EventBlock,
 	GameArea,
 	GameAreaKind,
@@ -27,8 +35,24 @@ import type {
 	PickupObject,
 	PixelAsset,
 } from "../../types/game";
+import { ProjectDialog } from "../project/ProjectDialog";
 import { AssetBrowser } from "./AssetBrowser";
+import { FoliageBrushInspector } from "./FoliageBrushInspector";
+import {
+	MapBrushInspector,
+	type MapBrushMask,
+	type WaterBrushAction,
+} from "./MapBrushInspector";
 import { MapInspector } from "./MapInspector";
+import {
+	type MapAuthoringMode,
+	MapContextInspector,
+	MapModeToolbar,
+	type MapTerrainTool,
+	MapWorkspaceSidebar,
+	type MapWorldSetting,
+} from "./MapWorkspacePanels";
+import { MapWorldInspector } from "./MapWorldInspector";
 import { resolveMapEditorSelection } from "./mapEditorSelection";
 import {
 	GAMEPLAY_OVERLAY_FILTERS,
@@ -44,11 +68,13 @@ import { SceneTransformInspector } from "./SceneTransformInspector";
 import {
 	deleteSceneSelection,
 	duplicateSceneSelection,
+	getSceneAppearance,
 	getSceneEntity,
 	placeSceneAsset,
 	SCENE_ASSET_MIME,
 	type SceneAsset,
 	sceneAssets,
+	updateSceneAppearance,
 } from "./sceneEditing";
 import { ThreeDPreview } from "./ThreeDPreview";
 import {
@@ -67,7 +93,9 @@ import {
 	type TerrainHeightOperation,
 	terrainBrushCellKey,
 } from "./terrainBrush";
+import { isMapEditorInputBlocked } from "./threeDEditorCamera";
 import { cloneCurrentProject, useMapEditHistory } from "./useMapEditHistory";
+import { useMapFoliageBrush } from "./useMapFoliageBrush";
 
 type MapEditorTool =
 	| "select"
@@ -123,6 +151,14 @@ const MIN_PALETTE_WIDTH = 180;
 const MAX_PALETTE_WIDTH = 420;
 const MIN_INSPECTOR_WIDTH = 220;
 const MAX_INSPECTOR_WIDTH = 520;
+const mapAuthoringModes = ["select", "foliage", "terrain", "water"] as const;
+const worldSettingNames: Record<MapWorldSetting, string> = {
+	area: "Area & Layers",
+	sky: "Sky & Lighting",
+	physics: "Gravity & Physics",
+	spawn: "Player & Spawn",
+	hud: "HUD Settings",
+};
 const areaKindOptions: GameAreaKind[] = [
 	"outdoor",
 	"indoor",
@@ -244,8 +280,16 @@ function emptyPixels(
 
 export function MapEditor({
 	onViewChange,
+	onOpenAsset,
+	onOpenStory,
+	onOpenPlayer,
+	onOpenHud,
 }: {
 	onViewChange?: (view: "2d" | "3d") => void;
+	onOpenAsset?: (id: string) => void;
+	onOpenStory?: (selection: EditorSelection) => void;
+	onOpenPlayer?: () => void;
+	onOpenHud?: () => void;
 } = {}) {
 	const editorRootRef = useRef<HTMLElement>(null);
 	const pointerHistoryRef = useRef(false);
@@ -327,12 +371,37 @@ export function MapEditor({
 	const [activeTool, setActiveTool] = useState<MapEditorTool>(
 		incomingNpcId ? "paint" : "select",
 	);
-	const [mapView, setMapView] = useState<MapWorkspaceView>(() =>
-		localStorage.getItem("map-workspace-view-v1") === "3d" ? "3d" : "2d",
-	);
+	const [mapView, setMapView] = useState<MapWorkspaceView>(() => {
+		try {
+			const stored = localStorage.getItem("map-workspace-view-v1");
+			if (stored === "2d" || stored === "3d") return stored;
+		} catch {
+			/* Workspace preferences are optional. */
+		}
+		return project.objects.some((entry) =>
+			entry.threeVisual?.assetId?.startsWith("mere-"),
+		)
+			? "3d"
+			: "2d";
+	});
+	const [authoringMode, setAuthoringMode] =
+		useState<MapAuthoringMode>("select");
+	const [terrainTool, setTerrainTool] = useState<MapTerrainTool>("raise");
+	const [terrainMask, setTerrainMask] = useState<MapBrushMask>("all");
+	const [worldSetting, setWorldSetting] = useState<MapWorldSetting>();
+	const [placementAsset, setPlacementAsset] = useState<SceneAsset>();
+	const [draggedAsset, setDraggedAsset] = useState<SceneAsset>();
+	const [waterAction, setWaterAction] = useState<WaterBrushAction>("paint");
+	const [waterLevel, setWaterLevel] = useState(0);
+	const [shoreMaterial, setShoreMaterial] = useState("grass");
+	const [foliageMode, setFoliageMode] = useState<"paint" | "erase">("paint");
+	const foliage = useMapFoliageBrush(project, activeArea, foliageMode);
 	useEffect(() => {
 		if (sourceRequest?.section === "map") {
 			setActiveTool("select");
+			setAuthoringMode("select");
+			setWorldSetting(undefined);
+			setPlacementAsset(undefined);
 			setFocusRequest((n) => n + 1);
 		}
 	}, [sourceRequest]);
@@ -514,8 +583,21 @@ export function MapEditor({
 				event.altKey ||
 				event.ctrlKey ||
 				event.metaKey ||
-				isTypingTarget(event.target)
+				isMapEditorInputBlocked(event.target)
 			) {
+				return;
+			}
+			if (mapView === "3d") {
+				const next = /^[1-4]$/.test(event.key)
+					? mapAuthoringModes[Number(event.key) - 1]
+					: undefined;
+				if (next) {
+					event.preventDefault();
+					selectAuthoringMode(next);
+				} else if (event.key === "Escape" && placementAsset) {
+					event.preventDefault();
+					setPlacementAsset(undefined);
+				}
 				return;
 			}
 
@@ -541,14 +623,14 @@ export function MapEditor({
 
 		window.addEventListener("keydown", handleKeyDown);
 		return () => window.removeEventListener("keydown", handleKeyDown);
-	}, [setMapPaletteSelection]);
+	});
 
 	useEffect(() => {
 		function shortcut(event: KeyboardEvent) {
 			if (
 				editorRootRef.current?.closest("[hidden]") ||
 				event.defaultPrevented ||
-				isTypingTarget(event.target) ||
+				isMapEditorInputBlocked(event.target) ||
 				event.altKey
 			)
 				return;
@@ -569,7 +651,11 @@ export function MapEditor({
 			} else if (!modifier && key === "f") {
 				event.preventDefault();
 				setFocusRequest((value) => value + 1);
-			} else if (!modifier && ["w", "e", "r"].includes(key)) {
+			} else if (
+				mapView === "2d" &&
+				!modifier &&
+				["w", "e", "r"].includes(key)
+			) {
 				event.preventDefault();
 				setTransformMode(
 					key === "w" ? "translate" : key === "e" ? "rotate" : "scale",
@@ -583,9 +669,38 @@ export function MapEditor({
 		return () => window.removeEventListener("keydown", shortcut);
 	});
 
-	function addAsset(asset: SceneAsset, position?: { x: number; y: number }) {
+	function selectAuthoringMode(mode: MapAuthoringMode) {
+		setAuthoringMode(mode);
+		setWorldSetting(undefined);
+		setPlacementAsset(undefined);
 		setActiveTool("select");
 		setIsTerrainPaintArmed(false);
+		setMapPaletteSelection({ type: "none" });
+		if (mode === "water" || (mode === "terrain" && terrainTool !== "paint")) {
+			setTerrainGesture((value) => (value === "fill" ? "brush" : value));
+		}
+	}
+
+	function selectScene(next: EditorSelection) {
+		selectAuthoringMode("select");
+		setSelection(next);
+	}
+
+	function changeMapView(view: MapWorkspaceView) {
+		if (
+			view === "3d" &&
+			mapView === "2d" &&
+			isTerrainPaintArmed &&
+			paintTarget === "terrain"
+		) {
+			setTerrainTool("paint");
+			setAuthoringMode("terrain");
+		}
+		setMapView(view);
+	}
+
+	function addAsset(asset: SceneAsset, position?: { x: number; y: number }) {
+		selectAuthoringMode("select");
 		setTransformMode("translate");
 		if (mapView === "3d" && !position) {
 			setAddAssetRequest({ asset, serial: Date.now() });
@@ -1112,22 +1227,22 @@ export function MapEditor({
 		const npc = npcLookup.get(cellKey(x, y));
 		const structure = findStructureAt(x, y);
 
-		if (object) {
+		if (object && !object.scene?.hidden) {
 			setSelection({ type: "object", areaId: activeArea.id, id: object.id });
 			return true;
 		}
 
-		if (npc) {
+		if (npc && !npc.scene?.hidden) {
 			setSelection({ type: "npc", areaId: activeArea.id, id: npc.id });
 			return true;
 		}
 
-		if (pickup) {
+		if (pickup && !pickup.scene?.hidden) {
 			setSelection({ type: "pickup", areaId: activeArea.id, id: pickup.id });
 			return true;
 		}
 
-		if (eventBlock) {
+		if (eventBlock && !eventBlock.scene?.hidden) {
 			setSelection({
 				type: "eventBlock",
 				areaId: activeArea.id,
@@ -1136,7 +1251,7 @@ export function MapEditor({
 			return true;
 		}
 
-		if (structure) {
+		if (structure && !structure.scene?.hidden) {
 			setSelection({
 				type: "structure",
 				areaId: activeArea.id,
@@ -1156,23 +1271,31 @@ export function MapEditor({
 
 	function getDraggableEntityAt(x: number, y: number) {
 		const object = objectLookup.get(cellKey(x, y)) ?? findObjectAt(x, y);
-		if (object) {
-			return { type: "object" as const, id: object.id };
+		if (object && !object.scene?.hidden) {
+			return object.scene?.locked
+				? undefined
+				: { type: "object" as const, id: object.id };
 		}
 		const npc = npcLookup.get(cellKey(x, y));
-		if (npc) {
-			return { type: "npc" as const, id: npc.id };
+		if (npc && !npc.scene?.hidden) {
+			return npc.scene?.locked
+				? undefined
+				: { type: "npc" as const, id: npc.id };
 		}
 		const pickup = pickupLookup.get(cellKey(x, y));
-		if (pickup) {
-			return { type: "pickup" as const, id: pickup.id };
+		if (pickup && !pickup.scene?.hidden) {
+			return pickup.scene?.locked
+				? undefined
+				: { type: "pickup" as const, id: pickup.id };
 		}
 		const eventBlock = eventLookup.get(cellKey(x, y));
-		if (eventBlock) {
-			return { type: "eventBlock" as const, id: eventBlock.id };
+		if (eventBlock && !eventBlock.scene?.hidden) {
+			return eventBlock.scene?.locked
+				? undefined
+				: { type: "eventBlock" as const, id: eventBlock.id };
 		}
 		const structure = findStructureAt(x, y);
-		return structure
+		return structure && !structure.scene?.hidden && !structure.scene?.locked
 			? { type: "structure" as const, id: structure.id }
 			: undefined;
 	}
@@ -1243,6 +1366,10 @@ export function MapEditor({
 	function deleteEntity(
 		entity: NonNullable<ReturnType<typeof selectedEntityAt>>,
 	) {
+		if (
+			getSceneAppearance(project, { ...entity, areaId: activeArea.id }).locked
+		)
+			return;
 		if (entity.type === "object") {
 			deleteObject(entity.id);
 		} else if (entity.type === "npc") {
@@ -1823,14 +1950,870 @@ export function MapEditor({
 		activeTool === "select"
 			? getCurrentSelectionLabel()
 			: getPaintTargetLabel();
+	const isThreeWorkspace = mapView === "3d";
+	const sceneEntity = getSceneEntity(project, selection);
+	const sceneAppearance = getSceneAppearance(project, selection);
+	const isBrushInspector =
+		authoringMode === "terrain" || authoringMode === "water";
+	const isWaterBrush = authoringMode === "water";
+	const terrainPaintTile = isWaterBrush
+		? waterAction === "paint"
+			? "water"
+			: waterAction === "restore"
+				? shoreMaterial
+				: undefined
+		: authoringMode === "terrain" && terrainTool === "paint"
+			? selectedTerrainId
+			: undefined;
+	const terrainHeightTool = isWaterBrush
+		? waterAction === "elevation"
+			? "set"
+			: undefined
+		: authoringMode === "terrain" && terrainTool !== "paint"
+			? terrainTool
+			: undefined;
+	const inspectorTitle = worldSetting
+		? worldSettingNames[worldSetting]
+		: authoringMode === "foliage"
+			? "Foliage Scatter"
+			: authoringMode === "terrain"
+				? "Terrain Sculpt"
+				: isWaterBrush
+					? "Water"
+					: sceneEntity
+						? getCurrentSelectionLabel()
+						: "Scene";
+	const properties = (
+		<details
+			className="scene-gameplay"
+			open={!isThreeWorkspace || sourceRequest?.section === "map"}
+		>
+			<summary>Properties & gameplay</summary>
+			<fieldset
+				className="scene-gameplay-fields"
+				disabled={sceneAppearance.locked}
+			>
+				<MapInspector
+					project={project}
+					activeArea={activeArea}
+					selected={selected}
+					selectedTerrainId={selectedTerrainId}
+					selectedOverlayId={selectedOverlayId}
+					recordMapEdit={recordMapEdit}
+				/>
+			</fieldset>
+		</details>
+	);
+	const objectActions = (
+		<fieldset className="scene-selection-actions">
+			<legend className="sr-only">Selected object actions</legend>
+			<Button
+				type="button"
+				disabled={!sceneEntity || sceneAppearance?.hidden}
+				onClick={() => setFocusRequest((value) => value + 1)}
+				title="Focus selected (F)"
+			>
+				<Focus aria-hidden="true" />
+				Focus
+			</Button>
+			<Button
+				type="button"
+				disabled={!sceneEntity || sceneAppearance?.locked}
+				onClick={() => duplicateSceneSelection(selection)}
+				title="Duplicate (Ctrl/Cmd+D)"
+			>
+				<Copy aria-hidden="true" />
+				Duplicate
+			</Button>
+			<Button
+				type="button"
+				disabled={!sceneEntity || sceneAppearance?.locked}
+				onClick={() => deleteSceneSelection(selection)}
+				title="Delete selected (Delete)"
+			>
+				<Trash2 aria-hidden="true" />
+				Delete
+			</Button>
+		</fieldset>
+	);
+	const historyActions = (
+		<>
+			<Button
+				disabled={!canUndo}
+				onClick={undoMapEdit}
+				type="button"
+				title="Undo (Ctrl/Cmd+Z)"
+			>
+				<Undo2 aria-hidden="true" />
+				Undo
+			</Button>
+			<Button
+				disabled={!canRedo}
+				onClick={redoMapEdit}
+				type="button"
+				title="Redo (Ctrl/Cmd+Shift+Z)"
+			>
+				<Redo2 aria-hidden="true" />
+				Redo
+			</Button>
+		</>
+	);
+	const viewActions = (
+		<div className="editor-tab-group map-view-toggle">
+			{(["2d", "3d"] as const).map((view) => (
+				<Button
+					variant="ghost"
+					className={mapView === view ? "selected" : ""}
+					onClick={() => changeMapView(view)}
+					type="button"
+					key={view}
+					aria-pressed={mapView === view}
+				>
+					{view === "2d" ? (
+						<Grid2X2 aria-hidden="true" />
+					) : (
+						<Box aria-hidden="true" />
+					)}
+					{view.toUpperCase()} View
+				</Button>
+			))}
+		</div>
+	);
+
+	function renderLegacyTools() {
+		return (
+			<aside className="tool-panel map-tool-panel">
+				<div className="map-tool-panel-content">
+					<AssetBrowser project={project} onAdd={(asset) => addAsset(asset)} />
+					<details className="map-authoring-tools" open={mapView === "2d"}>
+						<summary>Map tools & area settings</summary>
+						<div className="panel-title">Area</div>
+						<div className="form-stack area-panel">
+							<label>
+								Editing
+								<NativeSelect
+									onChange={(event) => setActiveArea(event.target.value)}
+									value={activeArea.id}
+								>
+									{project.areas.map((area) => (
+										<option key={area.id} value={area.id}>
+											{area.name}
+										</option>
+									))}
+								</NativeSelect>
+							</label>
+							<label>
+								Name
+								<Input
+									onChange={(event) =>
+										updateActiveArea({ name: event.target.value })
+									}
+									value={activeArea.name}
+								/>
+							</label>
+							<label>
+								Kind
+								<NativeSelect
+									onChange={(event) =>
+										updateActiveArea({
+											kind: event.target.value as GameAreaKind,
+										})
+									}
+									value={activeArea.kind}
+								>
+									{areaKindOptions.map((kind) => (
+										<option key={kind} value={kind}>
+											{kind}
+										</option>
+									))}
+								</NativeSelect>
+							</label>
+							<div className="area-create-row">
+								<NativeSelect
+									onChange={(event) =>
+										setNewAreaTemplateId(event.target.value as AreaTemplateId)
+									}
+									value={newAreaTemplateId}
+								>
+									{areaTemplates.map((template) => (
+										<option key={template.id} value={template.id}>
+											{template.label}
+										</option>
+									))}
+								</NativeSelect>
+								<Button onClick={createNewArea} type="button">
+									Add
+								</Button>
+							</div>
+							<Button
+								variant="destructive"
+								disabled={project.areas.length <= 1}
+								onClick={() => deleteArea(activeArea.id)}
+								type="button"
+							>
+								Delete area
+							</Button>
+							{areaLinks.length > 0 ? (
+								<div className="area-link-list">
+									{areaLinks.map((eventBlock) => {
+										const targetArea = project.areas.find(
+											(area) => area.id === eventBlock.link?.targetAreaId,
+										);
+										return (
+											<div key={eventBlock.id}>
+												{eventBlock.name} {"->"}{" "}
+												{targetArea?.name ?? "Unlinked"}
+											</div>
+										);
+									})}
+								</div>
+							) : null}
+						</div>
+						<div className="panel-title">Map size</div>
+						<div className="map-size-readout">
+							{activeArea.width} x {activeArea.height} tiles
+						</div>
+						<div className="form-grid map-size-grid">
+							<label>
+								Width
+								<Input
+									min={1}
+									onChange={(event) =>
+										setDraftMapSize((size) => ({
+											...size,
+											width: Number(event.target.value),
+										}))
+									}
+									type="number"
+									value={draftMapSize.width}
+								/>
+							</label>
+							<label>
+								Height
+								<Input
+									min={1}
+									onChange={(event) =>
+										setDraftMapSize((size) => ({
+											...size,
+											height: Number(event.target.value),
+										}))
+									}
+									type="number"
+									value={draftMapSize.height}
+								/>
+							</label>
+						</div>
+						<Button
+							className="full-width"
+							onClick={applyMapResize}
+							type="button"
+						>
+							Apply Resize
+						</Button>
+						<div className="quick-grow-actions">
+							<Button onClick={() => growMap(10, 0)} type="button">
+								Add 10 Right
+							</Button>
+							<Button onClick={() => growMap(0, 10)} type="button">
+								Add 10 Down
+							</Button>
+						</div>
+						{resizeMessage ? (
+							<p className="tool-note">{resizeMessage}</p>
+						) : null}
+
+						<details open className="palette-section">
+							<summary>Terrain</summary>
+							<div className="palette-list tile-palette">
+								{terrainPresets.map((tile) => {
+									const style = project.tileStyles[tile.id] ?? {
+										color: tile.color,
+										label: tile.label,
+									};
+									return (
+										<Button
+											className={`palette-item ${
+												selectedTerrainId === tile.id &&
+												paintTarget === "terrain"
+													? "selected"
+													: ""
+											}`}
+											key={tile.id}
+											onClick={() => selectTerrain(tile.id)}
+											type="button"
+										>
+											<span
+												className="swatch pixel-swatch"
+												style={{
+													background: style.color,
+													backgroundImage: pixelAssetUrls[tile.id],
+												}}
+											/>
+											{style.label ?? tile.label}
+										</Button>
+									);
+								})}
+							</div>
+						</details>
+
+						<details className="palette-section">
+							<summary>Overlays</summary>
+							<div className="palette-list tile-palette">
+								{overlayPresets.map((overlay) => (
+									<Button
+										className={`palette-item ${
+											selectedOverlayId === overlay.id &&
+											paintTarget === "overlay"
+												? "selected"
+												: ""
+										}`}
+										key={overlay.id}
+										onClick={() => selectOverlay(overlay.id)}
+										type="button"
+									>
+										<span
+											className="swatch pixel-swatch"
+											style={{
+												background: overlay.color,
+												backgroundImage: pixelAssetUrls[overlay.id],
+											}}
+										/>
+										{overlay.label}
+									</Button>
+								))}
+							</div>
+						</details>
+
+						<details className="palette-section">
+							<summary>Structures</summary>
+							<div className="palette-list tile-palette">
+								{structurePresets.map((structure) => (
+									<Button
+										className={`palette-item ${
+											selectedStructureId === structure.id &&
+											paintTarget === "structure"
+												? "selected"
+												: ""
+										}`}
+										key={structure.id}
+										onClick={() => selectStructure(structure.id)}
+										type="button"
+									>
+										<span
+											className="swatch structure-swatch"
+											style={{ background: structure.roofColor }}
+										/>
+										{structure.label}
+									</Button>
+								))}
+							</div>
+						</details>
+
+						<details className="palette-section">
+							<summary>Objects</summary>
+							<label>
+								Object definition
+								<NativeSelect
+									onChange={(event) => {
+										setSelectedObjectDefinitionId(event.target.value);
+										if (paintTarget === "object") {
+											setMapPaletteSelection({
+												objectDefinitionId: event.target.value,
+												type: "object",
+											});
+										}
+									}}
+									value={selectedObjectDefinitionId}
+								>
+									{project.objects.map((object) => (
+										<option key={object.id} value={object.id}>
+											{object.name}
+										</option>
+									))}
+								</NativeSelect>
+							</label>
+							<Button
+								className={`palette-item ${paintTarget === "object" ? "selected" : ""}`}
+								disabled={!selectedObjectDefinitionId}
+								onClick={() => {
+									setActiveTool("paint");
+									setPaintTarget("object");
+									setIsTerrainPaintArmed(false);
+									setMapPaletteSelection({
+										objectDefinitionId: selectedObjectDefinitionId,
+										type: "object",
+									});
+								}}
+								type="button"
+							>
+								<span className="swatch object-swatch">O</span>
+								{selectedObjectDefinition?.name ?? "Object"}
+							</Button>
+						</details>
+
+						<details className="palette-section">
+							<summary>Special</summary>
+							<Button
+								className={`palette-item ${paintTarget === "eventBlock" ? "selected" : ""}`}
+								onClick={() => {
+									setActiveTool("paint");
+									setPaintTarget("eventBlock");
+									setIsTerrainPaintArmed(false);
+									setMapPaletteSelection({ type: "eventBlock" });
+								}}
+								type="button"
+							>
+								<span className="swatch event-swatch">E</span>
+								Event block
+							</Button>
+							<Button
+								className={`palette-item ${paintTarget === "pickup" ? "selected" : ""}`}
+								onClick={() => {
+									setActiveTool("paint");
+									setPaintTarget("pickup");
+									setIsTerrainPaintArmed(false);
+									setMapPaletteSelection({
+										itemId: project.items[0]?.id,
+										type: "pickup",
+									});
+								}}
+								type="button"
+							>
+								<span className="swatch pickup-swatch">P</span>
+								Pickup
+							</Button>
+							<label>
+								NPC definition
+								<NativeSelect
+									onChange={(event) => {
+										setSelectedNpcDefinitionId(event.target.value);
+										if (paintTarget === "npc") {
+											setMapPaletteSelection({
+												npcDefinitionId: event.target.value,
+												type: "npc",
+											});
+										}
+									}}
+									value={selectedNpcDefinitionId}
+								>
+									{project.npcs.map((npc) => (
+										<option key={npc.id} value={npc.id}>
+											{npc.name}
+										</option>
+									))}
+								</NativeSelect>
+							</label>
+							<Button
+								className={`palette-item ${paintTarget === "npc" ? "selected" : ""}`}
+								disabled={!selectedNpcDefinitionId}
+								onClick={() => {
+									setActiveTool("paint");
+									setPaintTarget("npc");
+									setIsTerrainPaintArmed(false);
+									setMapPaletteSelection({
+										npcDefinitionId: selectedNpcDefinitionId,
+										type: "npc",
+									});
+								}}
+								type="button"
+							>
+								<span className="swatch npc-swatch">N</span>
+								NPC
+							</Button>
+						</details>
+
+						<div className="panel-title">Tools</div>
+						<div className="tool-button-grid">
+							<Button
+								className={activeTool === "select" ? "selected" : ""}
+								onClick={() => {
+									setActiveTool("select");
+									setIsTerrainPaintArmed(false);
+									setMapPaletteSelection({ type: "none" });
+								}}
+								type="button"
+							>
+								Select
+							</Button>
+							<Button
+								className={activeTool === "paint" ? "selected" : ""}
+								onClick={() => {
+									setActiveTool("paint");
+									setIsTerrainPaintArmed(false);
+									setMapPaletteSelection({ type: "none" });
+								}}
+								type="button"
+							>
+								Paint
+							</Button>
+							<Button
+								className={activeTool === "erase" ? "selected" : ""}
+								onClick={() => {
+									setActiveTool("erase");
+									setIsTerrainPaintArmed(false);
+									setMapPaletteSelection({ type: "none" });
+								}}
+								type="button"
+							>
+								Erase
+							</Button>
+							<Button
+								className={activeTool === "pan" ? "selected" : ""}
+								onClick={() => {
+									setActiveTool("pan");
+									setIsTerrainPaintArmed(false);
+									setMapPaletteSelection({ type: "none" });
+								}}
+								type="button"
+							>
+								Pan
+							</Button>
+						</div>
+						<div className="panel-title secondary">Height</div>
+						<div className="tool-button-grid">
+							<Button
+								className={activeTool === "raise-height" ? "selected" : ""}
+								onClick={() => {
+									setActiveTool("raise-height");
+									setPaintTarget("terrain");
+									setIsTerrainPaintArmed(false);
+									setMapPaletteSelection({ type: "none" });
+								}}
+								type="button"
+							>
+								Raise
+							</Button>
+							<Button
+								className={activeTool === "lower-height" ? "selected" : ""}
+								onClick={() => {
+									setActiveTool("lower-height");
+									setPaintTarget("terrain");
+									setIsTerrainPaintArmed(false);
+									setMapPaletteSelection({ type: "none" });
+								}}
+								type="button"
+							>
+								Lower
+							</Button>
+							<Button
+								className={activeTool === "flatten-height" ? "selected" : ""}
+								onClick={() => {
+									setActiveTool("flatten-height");
+									setPaintTarget("terrain");
+									setIsTerrainPaintArmed(false);
+									setMapPaletteSelection({ type: "none" });
+								}}
+								type="button"
+							>
+								Flatten
+							</Button>
+							<Button
+								className={activeTool === "slope-height" ? "selected" : ""}
+								onClick={() => {
+									setActiveTool("slope-height");
+									setPaintTarget("terrain");
+									setIsTerrainPaintArmed(false);
+									setMapPaletteSelection({ type: "none" });
+								}}
+								type="button"
+							>
+								Slope
+							</Button>
+							<Button
+								className={activeTool === "set-height" ? "selected" : ""}
+								onClick={() => {
+									setActiveTool("set-height");
+									setPaintTarget("terrain");
+									setIsTerrainPaintArmed(false);
+									setMapPaletteSelection({ type: "none" });
+								}}
+								type="button"
+							>
+								Set Height
+							</Button>
+							<Button
+								className={activeTool === "smooth-height" ? "selected" : ""}
+								onClick={() => {
+									setActiveTool("smooth-height");
+									setPaintTarget("terrain");
+									setIsTerrainPaintArmed(false);
+									setMapPaletteSelection({ type: "none" });
+								}}
+								type="button"
+							>
+								Smooth
+							</Button>
+							<Button
+								className={activeTool === "roughen-height" ? "selected" : ""}
+								onClick={() => {
+									setActiveTool("roughen-height");
+									setPaintTarget("terrain");
+									setIsTerrainPaintArmed(false);
+									setMapPaletteSelection({ type: "none" });
+								}}
+								type="button"
+							>
+								Roughen
+							</Button>
+						</div>
+						{activeTool === "set-height" || activeTool === "slope-height" ? (
+							<label>
+								{activeTool === "slope-height"
+									? "Slope end height"
+									: "Height value"}
+								<Input
+									max="8"
+									min="-2"
+									onChange={(event) =>
+										setHeightToolValue(Number(event.target.value))
+									}
+									type="number"
+									value={heightToolValue}
+								/>
+							</label>
+						) : null}
+						<p className="tool-note">
+							Hotkeys: 1 Select, 2 Paint, 3 Erase. Erase removes entities, then
+							overlays, then resets terrain to grass.
+						</p>
+
+						<div className="panel-title">Brush</div>
+						<div className="segmented-control">
+							{(["brush", "line", "rectangle", "fill"] as TerrainGesture[]).map(
+								(gesture) => (
+									<Button
+										className={terrainGesture === gesture ? "selected" : ""}
+										key={gesture}
+										onClick={() => selectTerrainGesture(gesture)}
+										type="button"
+									>
+										{gesture === "brush"
+											? "Brush"
+											: gesture === "line"
+												? "Line"
+												: gesture === "rectangle"
+													? "Rectangle"
+													: "Fill"}
+									</Button>
+								),
+							)}
+						</div>
+						{terrainGesture !== "fill" ? (
+							<label>
+								Mode
+								<NativeSelect
+									onChange={(event) =>
+										selectTerrainBrushMode(
+											event.target.value as TerrainBrushMode,
+										)
+									}
+									value={getTerrainBrushMode()}
+								>
+									<option value="paint">Paint terrain</option>
+									<option value="raise-height">Raise height</option>
+									<option value="lower-height">Lower height</option>
+									<option value="flatten-height">Flatten height</option>
+									<option value="slope-height">Slope height</option>
+									<option value="set-height">Set height</option>
+									<option value="smooth-height">Smooth height</option>
+									<option value="roughen-height">Roughen height</option>
+								</NativeSelect>
+							</label>
+						) : null}
+						{terrainGesture === "brush" ? (
+							<>
+								<div className="segmented-control">
+									{([1, 2, 3, 4, 5, 6, 7, 8] as BrushSize[]).map((size) => (
+										<Button
+											className={brushSize === size ? "selected" : ""}
+											key={size}
+											onClick={() => setBrushSize(size)}
+											type="button"
+										>
+											{size}
+										</Button>
+									))}
+								</div>
+								<div className="segmented-control">
+									{(["square", "circle"] as TerrainBrushShape[]).map(
+										(shape) => (
+											<Button
+												className={brushShape === shape ? "selected" : ""}
+												key={shape}
+												onClick={() => setBrushShape(shape)}
+												type="button"
+											>
+												{shape === "square" ? "Square" : "Circle"}
+											</Button>
+										),
+									)}
+								</div>
+							</>
+						) : null}
+						{terrainGesture !== "fill" && isHeightTool(activeTool) ? (
+							<label>
+								Strength
+								<RangeInput
+									max="4"
+									min="1"
+									onChange={(event) =>
+										setBrushStrength(Number(event.target.value))
+									}
+									step="1"
+									value={brushStrength}
+								/>
+								<span>{brushStrength}</span>
+							</label>
+						) : null}
+						{terrainGesture === "brush" &&
+						(activeTool === "raise-height" ||
+							activeTool === "lower-height" ||
+							activeTool === "smooth-height" ||
+							activeTool === "slope-height" ||
+							activeTool === "roughen-height") ? (
+							<label>
+								Falloff
+								<NativeSelect
+									onChange={(event) =>
+										setBrushFalloff(event.target.value as TerrainBrushFalloff)
+									}
+									value={brushFalloff}
+								>
+									<option value="hard">Hard</option>
+									<option value="linear">Linear</option>
+									<option value="smooth">Smooth</option>
+								</NativeSelect>
+							</label>
+						) : null}
+
+						<div className="panel-title secondary">View</div>
+						<div className="inline-actions">
+							<Button
+								onClick={() =>
+									setZoom((value) =>
+										Math.max(0.4, Number((value - 0.2).toFixed(1))),
+									)
+								}
+								type="button"
+							>
+								-
+							</Button>
+							<span className="zoom-readout">{Math.round(zoom * 100)}%</span>
+							<Button
+								onClick={() =>
+									setZoom((value) =>
+										Math.min(2.4, Number((value + 0.2).toFixed(1))),
+									)
+								}
+								type="button"
+							>
+								+
+							</Button>
+						</div>
+						<Button
+							className="full-width reset-zoom-button"
+							onClick={() => setZoom(1)}
+							type="button"
+						>
+							Reset Zoom
+						</Button>
+						<label className="checkbox-row standalone">
+							<Input
+								checked={showGrid}
+								onChange={(event) => setShowGrid(event.target.checked)}
+								type="checkbox"
+							/>
+							Show grid
+						</label>
+						<div className="panel-title">Filters</div>
+						<div className="filter-button-row">
+							<Button
+								onClick={() => setOverlayFilters(SHOW_ALL_OVERLAY_FILTERS)}
+								type="button"
+							>
+								Show All
+							</Button>
+							<Button
+								onClick={() => setOverlayFilters(HIDE_ALL_OVERLAY_FILTERS)}
+								type="button"
+							>
+								Hide All
+							</Button>
+							<Button
+								onClick={() => setOverlayFilters(GAMEPLAY_OVERLAY_FILTERS)}
+								type="button"
+							>
+								Gameplay View
+							</Button>
+						</div>
+						<div className="filter-grid">
+							{OVERLAY_FILTER_OPTIONS.map((option) => (
+								<label className="checkbox-row compact" key={option.key}>
+									<Input
+										checked={overlayFilters[option.key]}
+										onChange={() =>
+											setOverlayFilters((filters) =>
+												toggleMapOverlayFilter(filters, option.key),
+											)
+										}
+										type="checkbox"
+									/>
+									{option.label}
+								</label>
+							))}
+						</div>
+
+						<Button
+							className="primary-button full-width"
+							onClick={() => setIsPixelEditorOpen(true)}
+							type="button"
+						>
+							Tile Editor
+						</Button>
+
+						<div className="panel-title secondary">Tile style</div>
+						<div className="tile-style-list">
+							{terrainPresets.map((tile) => {
+								const style = project.tileStyles[tile.id] ?? {
+									color: tile.color,
+									label: tile.label,
+								};
+								return (
+									<label className="tile-style-row" key={tile.id}>
+										<span>{style.label ?? tile.label}</span>
+										<Input
+											aria-label={`${tile.label} color`}
+											onChange={(event) =>
+												updateTileStyle(tile.id, { color: event.target.value })
+											}
+											type="color"
+											value={style.color}
+										/>
+									</label>
+								);
+							})}
+						</div>
+					</details>
+				</div>
+				<div
+					aria-hidden="true"
+					className={`palette-resize-handle ${isResizingPalette ? "active" : ""}`}
+					onPointerDown={handlePaletteResizeStart}
+					onPointerMove={handlePaletteResizeMove}
+					onPointerUp={handlePaletteResizeEnd}
+				/>
+			</aside>
+		);
+	}
 
 	return (
 		<section
-			className="editor-panel map-editor"
+			className={`editor-panel map-editor${isThreeWorkspace ? " map-workspace-layout" : ""}`}
 			ref={editorRootRef}
 			onPointerDownCapture={(event) => {
 				if (
 					event.button === 0 &&
+					!event.altKey &&
 					event.target instanceof HTMLElement &&
 					event.target.closest(".map-stage, .three-d-preview-host")
 				) {
@@ -1863,768 +2846,85 @@ export function MapEditor({
 				} as CSSProperties
 			}
 		>
-			<aside className="tool-panel map-tool-panel">
-				<div className="map-tool-panel-content">
-					<AssetBrowser project={project} onAdd={(asset) => addAsset(asset)} />
-					<details className="map-authoring-tools" open={mapView === "2d"}>
-						<summary>Map tools & area settings</summary>
-						<div className="panel-title">Area</div>
-						<div className="form-stack area-panel">
-							<label>
-								Editing
-								<select
-									onChange={(event) => setActiveArea(event.target.value)}
-									value={activeArea.id}
-								>
-									{project.areas.map((area) => (
-										<option key={area.id} value={area.id}>
-											{area.name}
-										</option>
-									))}
-								</select>
-							</label>
-							<label>
-								Name
-								<input
-									onChange={(event) =>
-										updateActiveArea({ name: event.target.value })
-									}
-									value={activeArea.name}
-								/>
-							</label>
-							<label>
-								Kind
-								<select
-									onChange={(event) =>
-										updateActiveArea({
-											kind: event.target.value as GameAreaKind,
-										})
-									}
-									value={activeArea.kind}
-								>
-									{areaKindOptions.map((kind) => (
-										<option key={kind} value={kind}>
-											{kind}
-										</option>
-									))}
-								</select>
-							</label>
-							<div className="area-create-row">
-								<select
-									onChange={(event) =>
-										setNewAreaTemplateId(event.target.value as AreaTemplateId)
-									}
-									value={newAreaTemplateId}
-								>
-									{areaTemplates.map((template) => (
-										<option key={template.id} value={template.id}>
-											{template.label}
-										</option>
-									))}
-								</select>
-								<button onClick={createNewArea} type="button">
-									Add
-								</button>
-							</div>
-							<button
-								className="danger-button compact"
-								disabled={project.areas.length <= 1}
-								onClick={() => deleteArea(activeArea.id)}
-								type="button"
-							>
-								Delete area
-							</button>
-							{areaLinks.length > 0 ? (
-								<div className="area-link-list">
-									{areaLinks.map((eventBlock) => {
-										const targetArea = project.areas.find(
-											(area) => area.id === eventBlock.link?.targetAreaId,
-										);
-										return (
-											<div key={eventBlock.id}>
-												{eventBlock.name} {"->"}{" "}
-												{targetArea?.name ?? "Unlinked"}
-											</div>
-										);
-									})}
-								</div>
-							) : null}
-						</div>
-						<div className="panel-title">Map size</div>
-						<div className="map-size-readout">
-							{activeArea.width} x {activeArea.height} tiles
-						</div>
-						<div className="form-grid map-size-grid">
-							<label>
-								Width
-								<input
-									min={1}
-									onChange={(event) =>
-										setDraftMapSize((size) => ({
-											...size,
-											width: Number(event.target.value),
-										}))
-									}
-									type="number"
-									value={draftMapSize.width}
-								/>
-							</label>
-							<label>
-								Height
-								<input
-									min={1}
-									onChange={(event) =>
-										setDraftMapSize((size) => ({
-											...size,
-											height: Number(event.target.value),
-										}))
-									}
-									type="number"
-									value={draftMapSize.height}
-								/>
-							</label>
-						</div>
-						<button
-							className="full-width"
-							onClick={applyMapResize}
-							type="button"
-						>
-							Apply Resize
-						</button>
-						<div className="quick-grow-actions">
-							<button onClick={() => growMap(10, 0)} type="button">
-								Add 10 Right
-							</button>
-							<button onClick={() => growMap(0, 10)} type="button">
-								Add 10 Down
-							</button>
-						</div>
-						{resizeMessage ? (
-							<p className="tool-note">{resizeMessage}</p>
-						) : null}
-
-						<details open className="palette-section">
-							<summary>Terrain</summary>
-							<div className="palette-list tile-palette">
-								{terrainPresets.map((tile) => {
-									const style = project.tileStyles[tile.id] ?? {
-										color: tile.color,
-										label: tile.label,
-									};
-									return (
-										<button
-											className={`palette-item ${
-												selectedTerrainId === tile.id &&
-												paintTarget === "terrain"
-													? "selected"
-													: ""
-											}`}
-											key={tile.id}
-											onClick={() => selectTerrain(tile.id)}
-											type="button"
-										>
-											<span
-												className="swatch pixel-swatch"
-												style={{
-													background: style.color,
-													backgroundImage: pixelAssetUrls[tile.id],
-												}}
-											/>
-											{style.label ?? tile.label}
-										</button>
-									);
-								})}
-							</div>
-						</details>
-
-						<details className="palette-section">
-							<summary>Overlays</summary>
-							<div className="palette-list tile-palette">
-								{overlayPresets.map((overlay) => (
-									<button
-										className={`palette-item ${
-											selectedOverlayId === overlay.id &&
-											paintTarget === "overlay"
-												? "selected"
-												: ""
-										}`}
-										key={overlay.id}
-										onClick={() => selectOverlay(overlay.id)}
-										type="button"
-									>
-										<span
-											className="swatch pixel-swatch"
-											style={{
-												background: overlay.color,
-												backgroundImage: pixelAssetUrls[overlay.id],
-											}}
-										/>
-										{overlay.label}
-									</button>
-								))}
-							</div>
-						</details>
-
-						<details className="palette-section">
-							<summary>Structures</summary>
-							<div className="palette-list tile-palette">
-								{structurePresets.map((structure) => (
-									<button
-										className={`palette-item ${
-											selectedStructureId === structure.id &&
-											paintTarget === "structure"
-												? "selected"
-												: ""
-										}`}
-										key={structure.id}
-										onClick={() => selectStructure(structure.id)}
-										type="button"
-									>
-										<span
-											className="swatch structure-swatch"
-											style={{ background: structure.roofColor }}
-										/>
-										{structure.label}
-									</button>
-								))}
-							</div>
-						</details>
-
-						<details className="palette-section">
-							<summary>Objects</summary>
-							<label>
-								Object definition
-								<select
-									onChange={(event) => {
-										setSelectedObjectDefinitionId(event.target.value);
-										if (paintTarget === "object") {
-											setMapPaletteSelection({
-												objectDefinitionId: event.target.value,
-												type: "object",
-											});
-										}
-									}}
-									value={selectedObjectDefinitionId}
-								>
-									{project.objects.map((object) => (
-										<option key={object.id} value={object.id}>
-											{object.name}
-										</option>
-									))}
-								</select>
-							</label>
-							<button
-								className={`palette-item ${paintTarget === "object" ? "selected" : ""}`}
-								disabled={!selectedObjectDefinitionId}
-								onClick={() => {
-									setActiveTool("paint");
-									setPaintTarget("object");
-									setIsTerrainPaintArmed(false);
-									setMapPaletteSelection({
-										objectDefinitionId: selectedObjectDefinitionId,
-										type: "object",
-									});
-								}}
-								type="button"
-							>
-								<span className="swatch object-swatch">O</span>
-								{selectedObjectDefinition?.name ?? "Object"}
-							</button>
-						</details>
-
-						<details className="palette-section">
-							<summary>Special</summary>
-							<button
-								className={`palette-item ${paintTarget === "eventBlock" ? "selected" : ""}`}
-								onClick={() => {
-									setActiveTool("paint");
-									setPaintTarget("eventBlock");
-									setIsTerrainPaintArmed(false);
-									setMapPaletteSelection({ type: "eventBlock" });
-								}}
-								type="button"
-							>
-								<span className="swatch event-swatch">E</span>
-								Event block
-							</button>
-							<button
-								className={`palette-item ${paintTarget === "pickup" ? "selected" : ""}`}
-								onClick={() => {
-									setActiveTool("paint");
-									setPaintTarget("pickup");
-									setIsTerrainPaintArmed(false);
-									setMapPaletteSelection({
-										itemId: project.items[0]?.id,
-										type: "pickup",
-									});
-								}}
-								type="button"
-							>
-								<span className="swatch pickup-swatch">P</span>
-								Pickup
-							</button>
-							<label>
-								NPC definition
-								<select
-									onChange={(event) => {
-										setSelectedNpcDefinitionId(event.target.value);
-										if (paintTarget === "npc") {
-											setMapPaletteSelection({
-												npcDefinitionId: event.target.value,
-												type: "npc",
-											});
-										}
-									}}
-									value={selectedNpcDefinitionId}
-								>
-									{project.npcs.map((npc) => (
-										<option key={npc.id} value={npc.id}>
-											{npc.name}
-										</option>
-									))}
-								</select>
-							</label>
-							<button
-								className={`palette-item ${paintTarget === "npc" ? "selected" : ""}`}
-								disabled={!selectedNpcDefinitionId}
-								onClick={() => {
-									setActiveTool("paint");
-									setPaintTarget("npc");
-									setIsTerrainPaintArmed(false);
-									setMapPaletteSelection({
-										npcDefinitionId: selectedNpcDefinitionId,
-										type: "npc",
-									});
-								}}
-								type="button"
-							>
-								<span className="swatch npc-swatch">N</span>
-								NPC
-							</button>
-						</details>
-
-						<div className="panel-title">Tools</div>
-						<div className="tool-button-grid">
-							<button
-								className={activeTool === "select" ? "selected" : ""}
-								onClick={() => {
-									setActiveTool("select");
-									setIsTerrainPaintArmed(false);
-									setMapPaletteSelection({ type: "none" });
-								}}
-								type="button"
-							>
-								Select
-							</button>
-							<button
-								className={activeTool === "paint" ? "selected" : ""}
-								onClick={() => {
-									setActiveTool("paint");
-									setIsTerrainPaintArmed(false);
-									setMapPaletteSelection({ type: "none" });
-								}}
-								type="button"
-							>
-								Paint
-							</button>
-							<button
-								className={activeTool === "erase" ? "selected" : ""}
-								onClick={() => {
-									setActiveTool("erase");
-									setIsTerrainPaintArmed(false);
-									setMapPaletteSelection({ type: "none" });
-								}}
-								type="button"
-							>
-								Erase
-							</button>
-							<button
-								className={activeTool === "pan" ? "selected" : ""}
-								onClick={() => {
-									setActiveTool("pan");
-									setIsTerrainPaintArmed(false);
-									setMapPaletteSelection({ type: "none" });
-								}}
-								type="button"
-							>
-								Pan
-							</button>
-						</div>
-						<div className="panel-title secondary">Height</div>
-						<div className="tool-button-grid">
-							<button
-								className={activeTool === "raise-height" ? "selected" : ""}
-								onClick={() => {
-									setActiveTool("raise-height");
-									setPaintTarget("terrain");
-									setIsTerrainPaintArmed(false);
-									setMapPaletteSelection({ type: "none" });
-								}}
-								type="button"
-							>
-								Raise
-							</button>
-							<button
-								className={activeTool === "lower-height" ? "selected" : ""}
-								onClick={() => {
-									setActiveTool("lower-height");
-									setPaintTarget("terrain");
-									setIsTerrainPaintArmed(false);
-									setMapPaletteSelection({ type: "none" });
-								}}
-								type="button"
-							>
-								Lower
-							</button>
-							<button
-								className={activeTool === "flatten-height" ? "selected" : ""}
-								onClick={() => {
-									setActiveTool("flatten-height");
-									setPaintTarget("terrain");
-									setIsTerrainPaintArmed(false);
-									setMapPaletteSelection({ type: "none" });
-								}}
-								type="button"
-							>
-								Flatten
-							</button>
-							<button
-								className={activeTool === "slope-height" ? "selected" : ""}
-								onClick={() => {
-									setActiveTool("slope-height");
-									setPaintTarget("terrain");
-									setIsTerrainPaintArmed(false);
-									setMapPaletteSelection({ type: "none" });
-								}}
-								type="button"
-							>
-								Slope
-							</button>
-							<button
-								className={activeTool === "set-height" ? "selected" : ""}
-								onClick={() => {
-									setActiveTool("set-height");
-									setPaintTarget("terrain");
-									setIsTerrainPaintArmed(false);
-									setMapPaletteSelection({ type: "none" });
-								}}
-								type="button"
-							>
-								Set Height
-							</button>
-							<button
-								className={activeTool === "smooth-height" ? "selected" : ""}
-								onClick={() => {
-									setActiveTool("smooth-height");
-									setPaintTarget("terrain");
-									setIsTerrainPaintArmed(false);
-									setMapPaletteSelection({ type: "none" });
-								}}
-								type="button"
-							>
-								Smooth
-							</button>
-							<button
-								className={activeTool === "roughen-height" ? "selected" : ""}
-								onClick={() => {
-									setActiveTool("roughen-height");
-									setPaintTarget("terrain");
-									setIsTerrainPaintArmed(false);
-									setMapPaletteSelection({ type: "none" });
-								}}
-								type="button"
-							>
-								Roughen
-							</button>
-						</div>
-						{activeTool === "set-height" || activeTool === "slope-height" ? (
-							<label>
-								{activeTool === "slope-height"
-									? "Slope end height"
-									: "Height value"}
-								<input
-									max="8"
-									min="-2"
-									onChange={(event) =>
-										setHeightToolValue(Number(event.target.value))
-									}
-									type="number"
-									value={heightToolValue}
-								/>
-							</label>
-						) : null}
-						<p className="tool-note">
-							Hotkeys: 1 Select, 2 Paint, 3 Erase. Erase removes entities, then
-							overlays, then resets terrain to grass.
-						</p>
-
-						<div className="panel-title">Brush</div>
-						<div className="segmented-control">
-							{(["brush", "line", "rectangle", "fill"] as TerrainGesture[]).map(
-								(gesture) => (
-									<button
-										className={terrainGesture === gesture ? "selected" : ""}
-										key={gesture}
-										onClick={() => selectTerrainGesture(gesture)}
-										type="button"
-									>
-										{gesture === "brush"
-											? "Brush"
-											: gesture === "line"
-												? "Line"
-												: gesture === "rectangle"
-													? "Rectangle"
-													: "Fill"}
-									</button>
-								),
-							)}
-						</div>
-						{terrainGesture !== "fill" ? (
-							<label>
-								Mode
-								<select
-									onChange={(event) =>
-										selectTerrainBrushMode(
-											event.target.value as TerrainBrushMode,
-										)
-									}
-									value={getTerrainBrushMode()}
-								>
-									<option value="paint">Paint terrain</option>
-									<option value="raise-height">Raise height</option>
-									<option value="lower-height">Lower height</option>
-									<option value="flatten-height">Flatten height</option>
-									<option value="slope-height">Slope height</option>
-									<option value="set-height">Set height</option>
-									<option value="smooth-height">Smooth height</option>
-									<option value="roughen-height">Roughen height</option>
-								</select>
-							</label>
-						) : null}
-						{terrainGesture === "brush" ? (
-							<>
-								<div className="segmented-control">
-									{([1, 2, 3, 4, 5, 6, 7, 8] as BrushSize[]).map((size) => (
-										<button
-											className={brushSize === size ? "selected" : ""}
-											key={size}
-											onClick={() => setBrushSize(size)}
-											type="button"
-										>
-											{size}
-										</button>
-									))}
-								</div>
-								<div className="segmented-control">
-									{(["square", "circle"] as TerrainBrushShape[]).map(
-										(shape) => (
-											<button
-												className={brushShape === shape ? "selected" : ""}
-												key={shape}
-												onClick={() => setBrushShape(shape)}
-												type="button"
-											>
-												{shape === "square" ? "Square" : "Circle"}
-											</button>
-										),
-									)}
-								</div>
-							</>
-						) : null}
-						{terrainGesture !== "fill" && isHeightTool(activeTool) ? (
-							<label>
-								Strength
-								<input
-									max="4"
-									min="1"
-									onChange={(event) =>
-										setBrushStrength(Number(event.target.value))
-									}
-									step="1"
-									type="range"
-									value={brushStrength}
-								/>
-								<span>{brushStrength}</span>
-							</label>
-						) : null}
-						{terrainGesture === "brush" &&
-						(activeTool === "raise-height" ||
-							activeTool === "lower-height" ||
-							activeTool === "smooth-height" ||
-							activeTool === "slope-height" ||
-							activeTool === "roughen-height") ? (
-							<label>
-								Falloff
-								<select
-									onChange={(event) =>
-										setBrushFalloff(event.target.value as TerrainBrushFalloff)
-									}
-									value={brushFalloff}
-								>
-									<option value="hard">Hard</option>
-									<option value="linear">Linear</option>
-									<option value="smooth">Smooth</option>
-								</select>
-							</label>
-						) : null}
-
-						<div className="panel-title secondary">View</div>
-						<div className="inline-actions">
-							<button
-								onClick={() =>
-									setZoom((value) =>
-										Math.max(0.4, Number((value - 0.2).toFixed(1))),
-									)
-								}
-								type="button"
-							>
-								-
-							</button>
-							<span className="zoom-readout">{Math.round(zoom * 100)}%</span>
-							<button
-								onClick={() =>
-									setZoom((value) =>
-										Math.min(2.4, Number((value + 0.2).toFixed(1))),
-									)
-								}
-								type="button"
-							>
-								+
-							</button>
-						</div>
-						<button
-							className="full-width reset-zoom-button"
-							onClick={() => setZoom(1)}
-							type="button"
-						>
-							Reset Zoom
-						</button>
-						<label className="checkbox-row standalone">
-							<input
-								checked={showGrid}
-								onChange={(event) => setShowGrid(event.target.checked)}
-								type="checkbox"
-							/>
-							Show grid
-						</label>
-						<div className="panel-title">Filters</div>
-						<div className="filter-button-row">
-							<button
-								onClick={() => setOverlayFilters(SHOW_ALL_OVERLAY_FILTERS)}
-								type="button"
-							>
-								Show All
-							</button>
-							<button
-								onClick={() => setOverlayFilters(HIDE_ALL_OVERLAY_FILTERS)}
-								type="button"
-							>
-								Hide All
-							</button>
-							<button
-								onClick={() => setOverlayFilters(GAMEPLAY_OVERLAY_FILTERS)}
-								type="button"
-							>
-								Gameplay View
-							</button>
-						</div>
-						<div className="filter-grid">
-							{OVERLAY_FILTER_OPTIONS.map((option) => (
-								<label className="checkbox-row compact" key={option.key}>
-									<input
-										checked={overlayFilters[option.key]}
-										onChange={() =>
-											setOverlayFilters((filters) =>
-												toggleMapOverlayFilter(filters, option.key),
-											)
-										}
-										type="checkbox"
-									/>
-									{option.label}
-								</label>
-							))}
-						</div>
-
-						<button
-							className="primary-button full-width"
-							onClick={() => setIsPixelEditorOpen(true)}
-							type="button"
-						>
-							Tile Editor
-						</button>
-
-						<div className="panel-title secondary">Tile style</div>
-						<div className="tile-style-list">
-							{terrainPresets.map((tile) => {
-								const style = project.tileStyles[tile.id] ?? {
-									color: tile.color,
-									label: tile.label,
-								};
-								return (
-									<label className="tile-style-row" key={tile.id}>
-										<span>{style.label ?? tile.label}</span>
-										<input
-											aria-label={`${tile.label} color`}
-											onChange={(event) =>
-												updateTileStyle(tile.id, { color: event.target.value })
-											}
-											type="color"
-											value={style.color}
-										/>
-									</label>
-								);
-							})}
-						</div>
-					</details>
-				</div>
-				<div
-					aria-hidden="true"
-					className={`palette-resize-handle ${isResizingPalette ? "active" : ""}`}
-					onPointerDown={handlePaletteResizeStart}
-					onPointerMove={handlePaletteResizeMove}
-					onPointerUp={handlePaletteResizeEnd}
+			{isThreeWorkspace ? (
+				<MapWorkspaceSidebar
+					project={project}
+					area={activeArea}
+					selection={selection}
+					selectedAsset={placementAsset}
+					onAssetSelect={(asset) => {
+						const same =
+							placementAsset?.id === asset.id &&
+							placementAsset.kind === asset.kind;
+						selectAuthoringMode("select");
+						if (!same) setPlacementAsset(asset);
+					}}
+					onAssetAdd={addAsset}
+					onAssetDrag={setDraggedAsset}
+					mode={authoringMode}
+					terrainTool={terrainTool}
+					onModeChange={selectAuthoringMode}
+					onTerrainToolChange={(tool) => {
+						selectAuthoringMode("terrain");
+						setTerrainTool(tool);
+						if (tool !== "paint")
+							setTerrainGesture((value) =>
+								value === "fill" ? "brush" : value,
+							);
+					}}
+					worldSetting={worldSetting}
+					onWorldSettingChange={(setting) => {
+						selectAuthoringMode("select");
+						setWorldSetting(setting);
+					}}
+					onAreaChange={(areaId) => {
+						setActiveArea(areaId);
+						setPlacementAsset(undefined);
+					}}
+					onSelect={selectScene}
+					onFocus={(next) => {
+						selectScene(next);
+						setFocusRequest((value) => value + 1);
+					}}
+					getSceneAppearance={(next) => getSceneAppearance(project, next)}
+					onToggleVisibility={(next) =>
+						updateSceneAppearance(next, {
+							hidden: !getSceneAppearance(project, next)?.hidden,
+						})
+					}
+					onToggleLock={(next) =>
+						updateSceneAppearance(next, {
+							locked: !getSceneAppearance(project, next)?.locked,
+						})
+					}
 				/>
-			</aside>
+			) : (
+				renderLegacyTools()
+			)}
 
-			<div className="map-workspace-main">
-				<div className="map-workspace-toolbar">
-					<div className="segmented-control map-view-toggle">
-						<button
-							className={mapView === "2d" ? "selected" : ""}
-							onClick={() => setMapView("2d")}
-							type="button"
-						>
-							2D View
-						</button>
-						<button
-							className={mapView === "3d" ? "selected" : ""}
-							onClick={() => setMapView("3d")}
-							type="button"
-						>
-							3D View
-						</button>
+			<div
+				className={
+					isThreeWorkspace ? "map-workspace-viewport" : "map-workspace-main"
+				}
+			>
+				{isThreeWorkspace ? (
+					<MapModeToolbar
+						mode={authoringMode}
+						onModeChange={selectAuthoringMode}
+					>
+						{historyActions}
+						{viewActions}
+					</MapModeToolbar>
+				) : (
+					<div className="map-workspace-toolbar">
+						{viewActions}
+						<div className="map-workspace-status">
+							<strong title={mapWorkspaceStatus}>{activeArea.name}</strong>
+							<span className="map-editing-label">Editing</span>
+							{historyActions}
+						</div>
 					</div>
-					<div className="map-workspace-status">
-						<strong title={mapWorkspaceStatus}>{activeArea.name}</strong>
-						<span className="edit-mode-badge">Editing</span>
-						<button
-							disabled={!canUndo}
-							onClick={undoMapEdit}
-							type="button"
-							title="Undo (Ctrl/Cmd+Z)"
-						>
-							Undo
-						</button>
-						<button
-							disabled={!canRedo}
-							onClick={redoMapEdit}
-							type="button"
-							title="Redo (Ctrl/Cmd+Shift+Z)"
-						>
-							Redo
-						</button>
-					</div>
-				</div>
+				)}
 				{mapView === "2d" ? (
 					<div
 						aria-label="Map editing canvas"
@@ -2724,6 +3024,7 @@ export function MapEditor({
 									const rawEventBlock = eventLookup.get(key);
 									const eventBlock =
 										rawEventBlock &&
+										!rawEventBlock.scene?.hidden &&
 										(rawEventBlock.kind === "spawn"
 											? overlayFilters.spawnPoints || overlayFilters.eventBlocks
 											: overlayFilters.eventBlocks)
@@ -2819,7 +3120,7 @@ export function MapEditor({
 													</span>
 												</span>
 											) : null}
-											{object ? (
+											{object && !object.scene?.hidden ? (
 												<span
 													className={`object-marker ${
 														selection?.type === "object" &&
@@ -2842,7 +3143,7 @@ export function MapEditor({
 													</span>
 												</span>
 											) : null}
-											{pickup ? (
+											{pickup && !pickup.scene?.hidden ? (
 												<span
 													className={`pickup-marker ${
 														selection?.type === "pickup" &&
@@ -2859,7 +3160,7 @@ export function MapEditor({
 													</span>
 												</span>
 											) : null}
-											{npc ? (
+											{npc && !npc.scene?.hidden ? (
 												<span
 													className={`npc-marker alignment-${resolvedNpc?.attributes.alignment ?? "friendly"} ${
 														selection?.type === "npc" && selection.id === npc.id
@@ -2993,6 +3294,7 @@ export function MapEditor({
 							) : null}
 							{overlayFilters.structures
 								? activeArea.structures.map((structure) => {
+										if (structure.scene?.hidden) return null;
 										const preset = getStructurePreset(structure.structureId);
 										return (
 											<button
@@ -3043,8 +3345,7 @@ export function MapEditor({
 						transformMode={transformMode}
 						onTransformModeChange={(mode) => {
 							setTransformMode(mode);
-							setActiveTool("select");
-							setIsTerrainPaintArmed(false);
+							selectAuthoringMode("select");
 						}}
 						positionSnap={positionSnap}
 						onPositionSnapChange={setPositionSnap}
@@ -3053,189 +3354,276 @@ export function MapEditor({
 						focusRequest={focusRequest}
 						addAssetRequest={addAssetRequest}
 						onAssetDrop={addAsset}
+						placementAsset={placementAsset}
+						draggedAsset={draggedAsset}
+						onViewportSelect={() => setWorldSetting(undefined)}
+						externalBrush={
+							authoringMode === "foliage" ? foliage.brush : undefined
+						}
 						brushFalloff={brushFalloff}
 						brushShape={brushShape}
 						brushSize={brushSize}
 						brushStrength={brushStrength}
 						embedded
-						heightToolValue={heightToolValue}
+						heightToolValue={isWaterBrush ? waterLevel : heightToolValue}
 						hideDetails
-						onBrushFalloffChange={setBrushFalloff}
-						onBrushShapeChange={setBrushShape}
-						onBrushSizeChange={setBrushSize}
-						onBrushStrengthChange={setBrushStrength}
-						onTerrainGestureChange={selectTerrainGesture}
 						overlayFilters={overlayFilters}
 						terrainGesture={terrainGesture}
-						terrainPaintTileId={
-							isTerrainPaintArmed &&
-							activeTool === "paint" &&
-							paintTarget === "terrain"
-								? selectedTerrainId
-								: undefined
-						}
-						terrainHeightTool={
-							activeTool === "raise-height"
-								? "raise"
-								: activeTool === "lower-height"
-									? "lower"
-									: activeTool === "flatten-height"
-										? "flatten"
-										: activeTool === "slope-height"
-											? "slope"
-											: activeTool === "set-height"
-												? "set"
-												: activeTool === "smooth-height"
-													? "smooth"
-													: activeTool === "roughen-height"
-														? "roughen"
-														: undefined
+						terrainPaintTileId={terrainPaintTile}
+						terrainHeightTool={terrainHeightTool}
+						terrainBrushMask={
+							isWaterBrush
+								? waterAction === "paint"
+									? "all"
+									: "water"
+								: terrainMask
 						}
 					/>
 				)}
+				{isThreeWorkspace && (
+					<div className="map-workspace-nav">
+						<span title={mapWorkspaceStatus}>Editing · {activeArea.name}</span>
+						{placementAsset && (
+							<Button
+								type="button"
+								onClick={() => setPlacementAsset(undefined)}
+							>
+								Cancel placement · Esc
+							</Button>
+						)}
+						<span>v{project.metadata.version}</span>
+					</div>
+				)}
 			</div>
 
-			<aside className="inspector-panel map-inspector-panel">
-				<div
-					aria-hidden="true"
-					className={`inspector-resize-handle ${
-						isResizingInspector ? "active" : ""
-					}`}
-					onPointerDown={handleInspectorResizeStart}
-					onPointerMove={handleInspectorResizeMove}
-					onPointerUp={handleInspectorResizeEnd}
-				/>
-				<SceneHierarchy
-					project={project}
-					area={activeArea}
-					selection={selection}
-					onSelect={(next) => {
-						setSelection(next);
-						setMapPaletteSelection({ type: "none" });
-						setActiveTool("select");
-						setIsTerrainPaintArmed(false);
-					}}
-				/>
-				<fieldset className="scene-selection-actions">
-					<legend className="sr-only">Selected object actions</legend>
-					<button
-						type="button"
-						disabled={!getSceneEntity(project, selection)}
-						onClick={() => setFocusRequest((value) => value + 1)}
-						title="Focus selected (F)"
-					>
-						Focus
-					</button>
-					<button
-						type="button"
-						disabled={!getSceneEntity(project, selection)}
-						onClick={() => duplicateSceneSelection(selection)}
-						title="Duplicate (Ctrl/Cmd+D)"
-					>
-						Duplicate
-					</button>
-					<button
-						type="button"
-						disabled={!getSceneEntity(project, selection)}
-						onClick={() => deleteSceneSelection(selection)}
-						title="Delete selected (Delete)"
-					>
-						Delete
-					</button>
-				</fieldset>
-				<div className="scene-inspector-scroll">
-					<SceneTransformInspector project={project} selection={selection} />
-					<details
-						className="scene-gameplay"
-						open={mapView === "2d" || sourceRequest?.section === "map"}
-					>
-						<summary>Properties & gameplay</summary>
-						<MapInspector
+			{isThreeWorkspace ? (
+				<MapContextInspector
+					title={inspectorTitle}
+					subtitle={
+						worldSetting
+							? activeArea.name
+							: authoringMode === "select" && sceneEntity
+								? sceneEntity.id
+								: undefined
+					}
+				>
+					{worldSetting ? (
+						<MapWorldInspector
 							project={project}
-							activeArea={activeArea}
-							selected={selected}
-							selectedTerrainId={selectedTerrainId}
-							selectedOverlayId={selectedOverlayId}
-							recordMapEdit={recordMapEdit}
+							area={activeArea}
+							setting={worldSetting}
+							onOpenPlayer={onOpenPlayer}
+							onOpenHud={onOpenHud}
+						>
+							{worldSetting === "area" && (
+								<>
+									<div className="map-context-fields">
+										<label>
+											Area name
+											<Input
+												value={activeArea.name}
+												onChange={(event) =>
+													updateActiveArea({ name: event.target.value })
+												}
+											/>
+										</label>
+										<label>
+											Area kind
+											<NativeSelect
+												value={activeArea.kind}
+												onChange={(event) =>
+													updateActiveArea({
+														kind: event.target.value as GameAreaKind,
+													})
+												}
+											>
+												{areaKindOptions.map((kind) => (
+													<option key={kind} value={kind}>
+														{kind}
+													</option>
+												))}
+											</NativeSelect>
+										</label>
+										<p className="map-context-note">
+											{activeArea.width} × {activeArea.height} tiles
+										</p>
+									</div>
+									<fieldset className="map-context-fields">
+										<legend>Editor overlays</legend>
+										{OVERLAY_FILTER_OPTIONS.map((option) => (
+											<label className="checkbox-row compact" key={option.key}>
+												<Input
+													checked={overlayFilters[option.key]}
+													onChange={() =>
+														setOverlayFilters((filters) =>
+															toggleMapOverlayFilter(filters, option.key),
+														)
+													}
+													type="checkbox"
+												/>
+												{option.label}
+											</label>
+										))}
+									</fieldset>
+								</>
+							)}
+						</MapWorldInspector>
+					) : isBrushInspector ? (
+						<MapBrushInspector
+							tool={terrainTool}
+							waterAction={isWaterBrush ? waterAction : undefined}
+							onWaterActionChange={setWaterAction}
+							size={brushSize}
+							onSizeChange={setBrushSize}
+							shape={brushShape}
+							onShapeChange={setBrushShape}
+							gesture={terrainGesture}
+							onGestureChange={setTerrainGesture}
+							strength={brushStrength}
+							onStrengthChange={setBrushStrength}
+							falloff={brushFalloff}
+							onFalloffChange={setBrushFalloff}
+							height={isWaterBrush ? waterLevel : heightToolValue}
+							onHeightChange={isWaterBrush ? setWaterLevel : setHeightToolValue}
+							material={isWaterBrush ? shoreMaterial : selectedTerrainId}
+							onMaterialChange={
+								isWaterBrush ? setShoreMaterial : setSelectedTerrainId
+							}
+							mask={terrainMask}
+							onMaskChange={setTerrainMask}
 						/>
-					</details>
-				</div>
-			</aside>
+					) : authoringMode === "foliage" ? (
+						<FoliageBrushInspector
+							assets={foliage.assets}
+							settings={foliage.settings}
+							mode={foliageMode}
+							onModeChange={setFoliageMode}
+							onChange={(settings) =>
+								useProjectStore.getState().updateProject((draft) => {
+									draft.foliageBrush = settings;
+								})
+							}
+						/>
+					) : (
+						<>
+							{objectActions}
+							<SceneTransformInspector
+								project={project}
+								selection={selection}
+								onOpenAsset={onOpenAsset}
+								onOpenStory={onOpenStory}
+							/>
+							{properties}
+						</>
+					)}
+				</MapContextInspector>
+			) : (
+				<aside
+					className="inspector-panel map-inspector-panel"
+					aria-label="Map inspector"
+				>
+					<div
+						aria-hidden="true"
+						className={`inspector-resize-handle ${
+							isResizingInspector ? "active" : ""
+						}`}
+						onPointerDown={handleInspectorResizeStart}
+						onPointerMove={handleInspectorResizeMove}
+						onPointerUp={handleInspectorResizeEnd}
+					/>
+					<SceneHierarchy
+						project={project}
+						area={activeArea}
+						selection={selection}
+						onSelect={(next) => {
+							setSelection(next);
+							setMapPaletteSelection({ type: "none" });
+							setActiveTool("select");
+							setIsTerrainPaintArmed(false);
+						}}
+					/>
+					{objectActions}
+					<div className="scene-inspector-scroll">
+						<SceneTransformInspector project={project} selection={selection} />
+						{properties}
+					</div>
+				</aside>
+			)}
 
 			{isPixelEditorOpen && editingPixelAsset ? (
-				<div className="pixel-editor-backdrop">
-					<section className="pixel-editor-panel">
-						<div className="pixel-editor-header">
-							<strong>Tile Editor</strong>
-							<button onClick={() => setIsPixelEditorOpen(false)} type="button">
-								Close
-							</button>
-						</div>
-						<div className="pixel-editor-controls">
-							<label>
-								Asset
-								<select
-									onChange={(event) => setPixelAssetId(event.target.value)}
-									value={pixelAssetId}
-								>
-									{editablePixelAssetIds.map((id) => (
-										<option key={id} value={id}>
-											{project.pixelAssets[id]?.name ?? id}
-										</option>
-									))}
-								</select>
-							</label>
-							<label>
-								Colour
-								<input
-									onChange={(event) => setPixelColor(event.target.value)}
-									type="color"
-									value={pixelColor}
-								/>
-							</label>
-							<button onClick={clearPixelAsset} type="button">
+				<ProjectDialog
+					title="Tile Editor"
+					onClose={() => setIsPixelEditorOpen(false)}
+				>
+					<div className="pixel-editor-controls">
+						<label>
+							Asset
+							<NativeSelect
+								onChange={(event) => setPixelAssetId(event.target.value)}
+								value={pixelAssetId}
+							>
+								{editablePixelAssetIds.map((id) => (
+									<option key={id} value={id}>
+										{project.pixelAssets[id]?.name ?? id}
+									</option>
+								))}
+							</NativeSelect>
+						</label>
+						<label>
+							Colour
+							<Input
+								onChange={(event) => setPixelColor(event.target.value)}
+								type="color"
+								value={pixelColor}
+							/>
+						</label>
+						<div className="map-pixel-dialog-actions">
+							<Button onClick={clearPixelAsset} type="button">
 								Clear
-							</button>
-							<button
+							</Button>
+							<Button
 								onClick={() => resetPixelAsset(pixelAssetId)}
 								type="button"
 							>
 								Reset
-							</button>
+							</Button>
+							<Button onClick={() => setIsPixelEditorOpen(false)} type="button">
+								Close
+							</Button>
 						</div>
-						<div
-							className="pixel-grid"
-							onPointerLeave={() => setIsPaintingPixel(false)}
-							onPointerUp={() => setIsPaintingPixel(false)}
-							style={{
-								gridTemplateColumns: `repeat(${editingPixelAsset.width}, 18px)`,
-							}}
-						>
-							{editingPixelAsset.pixels.map((row, y) =>
-								row.map((color, x) => (
-									<button
-										aria-label={`Pixel ${x}, ${y}`}
-										className="pixel-cell"
-										key={pixelCellKey(editingPixelAsset.id, x, y)}
-										onPointerDown={() => {
-											setIsPaintingPixel(true);
+					</div>
+					<div
+						className="pixel-grid"
+						onPointerLeave={() => setIsPaintingPixel(false)}
+						onPointerUp={() => setIsPaintingPixel(false)}
+						style={{
+							gridTemplateColumns: `repeat(${editingPixelAsset.width}, 18px)`,
+						}}
+					>
+						{editingPixelAsset.pixels.map((row, y) =>
+							row.map((color, x) => (
+								<button
+									aria-label={`Pixel ${x}, ${y}`}
+									className="pixel-cell"
+									key={pixelCellKey(editingPixelAsset.id, x, y)}
+									onPointerDown={() => {
+										setIsPaintingPixel(true);
+										paintPixel(x, y);
+									}}
+									onPointerEnter={() => {
+										if (isPaintingPixel) {
 											paintPixel(x, y);
-										}}
-										onPointerEnter={() => {
-											if (isPaintingPixel) {
-												paintPixel(x, y);
-											}
-										}}
-										style={{
-											background: color === "transparent" ? "#f8fafc" : color,
-										}}
-										type="button"
-									/>
-								)),
-							)}
-						</div>
-					</section>
-				</div>
+										}
+									}}
+									style={{
+										background: color,
+									}}
+									type="button"
+								/>
+							)),
+						)}
+					</div>
+				</ProjectDialog>
 			) : null}
 		</section>
 	);

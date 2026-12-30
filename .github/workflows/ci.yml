@@ -5,6 +5,10 @@ on:
     branches:
       - release/staging
       - main
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*-preview.*'
 
 jobs:
   validate:
@@ -27,3 +31,40 @@ jobs:
       # Compiler tests use checked-in artifacts/fakes, never Blender regeneration.
       - name: Validate application, workspaces, and compiler
         run: npm run ci
+
+      - name: Check preview tag and package version agree
+        if: github.ref_type == 'tag'
+        run: node --input-type=commonjs -e "if (process.env.GITHUB_REF_NAME !== 'v' + require('./package.json').version) process.exit(1)"
+
+      - name: Build and play the downloadable preview over HTTP
+        if: github.event_name != 'pull_request'
+        run: |
+          npm run release:preview
+          npx playwright install --with-deps chromium
+          npm run test:e2e:preview
+
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
+        with:
+          name: tester-preview
+          path: release/adventure-game-builder-*.zip*
+          if-no-files-found: error
+
+  prerelease:
+    needs: validate
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: tester-preview
+          path: release
+      - name: Publish the tested ZIP and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --prerelease --title "$GITHUB_REF_NAME" \
+            --notes "Extract the ZIP, run node serve.mjs with Node 22.12+ and open the printed address. START-HERE.md includes the controls and the first editable scene."

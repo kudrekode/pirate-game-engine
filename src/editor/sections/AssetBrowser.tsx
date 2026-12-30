@@ -1,5 +1,7 @@
+import { Box, House, Plus, Trees, UserRound } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
+import { Button, Input } from "@/components/ui/control";
 import { requestThreeVisualAsset } from "../../runtime/three/threeVisualAssetLoader";
 import { getThreeVisualAssetDefinition } from "../../runtime/three/threeVisualAssetRegistry";
 import type { GameProject } from "../../types/game";
@@ -9,9 +11,15 @@ import { SCENE_ASSET_MIME, type SceneAsset, sceneAssets } from "./sceneEditing";
 export function AssetBrowser({
 	project,
 	onAdd,
+	selectedAsset,
+	onSelect,
+	onDragAsset,
 }: {
 	project: GameProject;
 	onAdd: (asset: SceneAsset) => void;
+	selectedAsset?: SceneAsset;
+	onSelect?: (asset: SceneAsset) => void;
+	onDragAsset?: (asset: SceneAsset | undefined) => void;
 }) {
 	const [query, setQuery] = useState("");
 	const [category, setCategory] = useState("All");
@@ -34,6 +42,7 @@ export function AssetBrowser({
 			const definition = getThreeVisualAssetDefinition(
 				assetId,
 				project.characterAssets,
+				project.assetCreator?.variants,
 			);
 			if (!definition || definition.thumbnailUrl) continue;
 			const loaded = requestThreeVisualAsset(definition, {
@@ -58,7 +67,12 @@ export function AssetBrowser({
 		return () => {
 			active = false;
 		};
-	}, [assets, project.characterAssets, thumbnails]);
+	}, [
+		assets,
+		project.characterAssets,
+		project.assetCreator?.variants,
+		thumbnails,
+	]);
 	const categories = ["All", ...new Set(assets.map((asset) => asset.category))];
 	const visible = assets.filter(
 		(asset) =>
@@ -69,12 +83,14 @@ export function AssetBrowser({
 	);
 	return (
 		<section className="scene-asset-browser" aria-label="Asset Browser">
-			<div className="panel-title">
-				Asset Browser <span>{assets.length}</span>
-			</div>
+			{!onSelect && (
+				<div className="panel-title">
+					Asset Browser <span>{assets.length}</span>
+				</div>
+			)}
 			<label className="asset-search">
 				<span className="sr-only">Search assets</span>
-				<input
+				<Input
 					placeholder="Search assets…"
 					value={query}
 					onChange={(event) => setQuery(event.target.value)}
@@ -83,27 +99,53 @@ export function AssetBrowser({
 			<fieldset className="asset-categories">
 				<legend className="sr-only">Asset categories</legend>
 				{categories.map((name) => (
-					<button
+					<Button
 						type="button"
 						key={name}
 						aria-pressed={category === name}
 						onClick={() => setCategory(name)}
 					>
 						{name}
-					</button>
+					</Button>
 				))}
 			</fieldset>
-			<p className="scene-hint">Drag into the world, or use Add.</p>
+			{!onSelect && (
+				<p className="scene-hint">Drag into the world, or use Add.</p>
+			)}
 			<div className="asset-card-grid">
 				{visible.map((asset) => {
 					const thumbnail =
 						getThreeVisualAssetDefinition(
 							asset.visual?.assetId,
 							project.characterAssets,
+							project.assetCreator?.variants,
 						)?.thumbnailUrl ?? thumbnails[asset.visual?.assetId ?? ""];
+					const selected =
+						selectedAsset?.id === asset.id && selectedAsset.kind === asset.kind;
+					const Icon =
+						asset.category === "Characters"
+							? UserRound
+							: asset.category === "Buildings"
+								? House
+								: asset.category === "Nature"
+									? Trees
+									: Box;
+					const preview = (
+						<>
+							<div className="asset-card-preview">
+								{thumbnail ? (
+									<img draggable={false} src={thumbnail} alt={asset.name} />
+								) : (
+									<Icon aria-hidden="true" />
+								)}
+							</div>
+							<strong title={asset.name}>{asset.name}</strong>
+							<small>{asset.category}</small>
+						</>
+					);
 					return (
 						<article
-							className="asset-card"
+							className={`asset-card${selected ? " is-selected" : ""}`}
 							key={`${asset.kind}:${asset.id}`}
 							aria-label={asset.name}
 							draggable
@@ -113,32 +155,33 @@ export function AssetBrowser({
 									JSON.stringify({ id: asset.id, kind: asset.kind }),
 								);
 								event.dataTransfer.effectAllowed = "copy";
+								onDragAsset?.(asset);
 							}}
+							onDragEnd={() => onDragAsset?.(undefined)}
 						>
-							<div className="asset-card-preview">
-								{thumbnail ? (
-									<img draggable={false} src={thumbnail} alt={asset.name} />
-								) : (
-									<span aria-hidden="true">
-										{asset.category === "Characters"
-											? "♟"
-											: asset.category === "Buildings"
-												? "⌂"
-												: asset.category === "Nature"
-													? "♧"
-													: "◇"}
-									</span>
-								)}
-							</div>
-							<strong title={asset.name}>{asset.name}</strong>
-							<small>{asset.category}</small>
-							<button
+							{onSelect ? (
+								<Button
+									variant="ghost"
+									type="button"
+									className="asset-card-select"
+									aria-label={`Place ${asset.name}`}
+									aria-pressed={selected}
+									onClick={() => onSelect(asset)}
+								>
+									{preview}
+								</Button>
+							) : (
+								preview
+							)}
+							<Button
 								type="button"
+								className="asset-card-add"
 								aria-label={`Add ${asset.name}`}
 								onClick={() => onAdd(asset)}
 							>
-								+ Add
-							</button>
+								<Plus aria-hidden="true" />
+								{!onSelect && "Add"}
+							</Button>
 						</article>
 					);
 				})}

@@ -31,6 +31,7 @@ import threeRuntimeSource from "./ThreeRuntimePanel.tsx?raw";
 import * as arrowPresentation from "./threeArrowPresentation";
 import * as characterAnimation from "./threeCharacterAnimation";
 import { emitThreePerformanceDiagnosticsEvent } from "./threePerformanceDiagnostics";
+import { CinematicRendererOwner } from "./threeRendererOwner";
 import {
 	clearThreeVisualAssetCacheForTests,
 	setThreeVisualAssetLoaderFactoryForTests,
@@ -58,6 +59,7 @@ const phaserSpies = vi.hoisted(() => ({
 
 const threeSpies = vi.hoisted(() => ({
 	WebGLRenderer: vi.fn(),
+	disposeRenderer: vi.fn(),
 	removeFromScene: vi.fn(),
 }));
 
@@ -298,8 +300,10 @@ vi.mock("three", () => {
 		PCFShadowMap: "PCFShadowMap",
 		PCFSoftShadowMap: "PCFSoftShadowMap",
 		PerspectiveCamera: class {
+			fov = 55;
 			lookAt = vi.fn();
 			position = { set: vi.fn() };
+			updateProjectionMatrix = vi.fn();
 		},
 		SphereGeometry: Disposable,
 		Scene: class {
@@ -311,7 +315,7 @@ vi.mock("three", () => {
 		WebGLRenderer: class {
 			domElement = document.createElement("canvas");
 			outputColorSpace: unknown;
-			dispose = vi.fn();
+			dispose = threeSpies.disposeRenderer;
 			render = vi.fn();
 			setClearColor = vi.fn();
 			setPixelRatio = vi.fn();
@@ -493,6 +497,7 @@ beforeEach(() => {
 	runtimeSpies.runRuntimeObjectBehaviour.mockClear();
 	phaserSpies.Game.mockClear();
 	threeSpies.WebGLRenderer.mockClear();
+	threeSpies.disposeRenderer.mockClear();
 	threeSpies.removeFromScene.mockClear();
 	vi.spyOn(window, "requestAnimationFrame").mockReturnValue(1);
 	vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => undefined);
@@ -609,6 +614,99 @@ describe("ThreeRuntimePanel", () => {
 		}
 	});
 
+	it.each([
+		{ loading: "short", provisional: false },
+		{ loading: "stalled", provisional: true },
+	])("keeps destination traversal live during a $loading model request and retries a failed model", async ({
+		provisional,
+	}) => {
+		const project = makeProject();
+		project.player.threeVisual = { mode: "placeholder" };
+		project.areas[0].objects.push(
+			makeObject({
+				x: 0,
+				y: 1,
+				threeVisual: { mode: "placeholder" },
+				interaction: {
+					type: "teleport",
+					activationMode: "on_interact",
+					prompt: "Cross ridge",
+					targetAreaId: "forest",
+					targetEventBlockId: "entry",
+				},
+			}),
+		);
+		project.areas.push(
+			makeArea({
+				id: "forest",
+				eventBlocks: [
+					{ id: "entry", name: "Entry", kind: "spawn", tag: "", x: 1, y: 1 },
+				],
+				objects: [
+					makeObject({
+						areaId: "forest",
+						id: "floor",
+						x: 2,
+						y: 2,
+						threeVisual: { mode: "asset", assetId: "world-floor" },
+					}),
+				],
+			}),
+		);
+		let failLoad!: (reason: Error) => void;
+		const loadAsync = vi.fn(
+			() =>
+				new Promise<never>((_, reject) => {
+					failLoad = reject;
+				}),
+		);
+		const restoreLoader = setThreeVisualAssetLoaderFactoryForTests(() => ({
+			loadAsync,
+		}));
+		try {
+			render(<ThreeRuntimePanel onRestart={vi.fn()} project={project} />);
+			const canvas = screen.getByLabelText("Three runtime viewport");
+			await screen.findByText(/Cross ridge/);
+			fireEvent.keyDown(window, { key: "e", code: "KeyE" });
+			await screen.findByText(/Loading scene models/);
+			expect(latestSession().traversal?.world.areaId).toBe("forest");
+			expect(latestSession().playerPosition).toEqual({ x: 1, y: 1 });
+			expect(getRuntimeDiagnosticsSnapshot().scene.buildCount).toBe(1);
+			expect(loadAsync).toHaveBeenCalledOnce();
+			if (provisional) {
+				await waitFor(
+					() =>
+						expect(getRuntimeDiagnosticsSnapshot().scene).toMatchObject({
+							areaId: "forest",
+							buildCount: 2,
+							lastRebuildReason: "area changed",
+						}),
+					{ timeout: 3000 },
+				);
+				expect(screen.getByLabelText("Three runtime viewport")).toBe(canvas);
+				expect(screen.getByText(/Loading scene models/)).toBeInTheDocument();
+				expect(loadAsync).toHaveBeenCalledOnce();
+			}
+			await act(async () => failLoad(new Error("Model unavailable")));
+			const retry = await screen.findByRole("button", { name: "Retry models" });
+			expect(getRuntimeDiagnosticsSnapshot().scene).toMatchObject({
+				areaId: "forest",
+				buildCount: provisional ? 3 : 2,
+				lastRebuildReason: provisional ? "asset state changed" : "area changed",
+			});
+			expect(screen.getByLabelText("Three runtime viewport")).toBe(canvas);
+			fireEvent.click(retry);
+			await waitFor(() => expect(loadAsync).toHaveBeenCalledTimes(2));
+			await act(async () => failLoad(new Error("Still unavailable")));
+			expect(
+				await screen.findByRole("button", { name: "Retry models" }),
+			).toBeInTheDocument();
+			expect(latestSession().traversal?.world.areaId).toBe("forest");
+		} finally {
+			restoreLoader();
+		}
+	});
+
 	it("requests player character assets through the shared renderer path", async () => {
 		clearThreeVisualAssetCacheForTests();
 		const restoreRegistry = setThreeVisualAssetRegistryForTests([
@@ -657,6 +755,23 @@ describe("ThreeRuntimePanel", () => {
 		expect(screen.getByText("Moved to 1, 0.")).toBeInTheDocument();
 	});
 
+	it("keeps the cinematic canvas across sequence remounts and disposes it on workspace exit", () => {
+		const project = makeProject();
+		const workspace = (key: string) => (
+			<CinematicRendererOwner>
+				<ThreeRuntimePanel key={key} onRestart={vi.fn()} project={project} />
+			</CinematicRendererOwner>
+		);
+		const view = render(workspace("first"));
+		const canvas = screen.getByLabelText("Three runtime viewport");
+		view.rerender(workspace("second"));
+		expect(screen.getByLabelText("Three runtime viewport")).toBe(canvas);
+		expect(threeSpies.WebGLRenderer).toHaveBeenCalledTimes(1);
+		expect(threeSpies.disposeRenderer).not.toHaveBeenCalled();
+		view.unmount();
+		expect(threeSpies.disposeRenderer).toHaveBeenCalledTimes(1);
+	});
+
 	it("bridges held diagonal input to subcell session movement and clears it on blur", async () => {
 		const project = makeProject();
 		project.objects = [
@@ -690,9 +805,18 @@ describe("ThreeRuntimePanel", () => {
 			fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown" });
 			expect(latestSession().playerPosition).toEqual({ x: 0, y: 0 });
 			expect(latestSession().traversal?.position.x).toBeCloseTo(0.2);
-			now.mockReturnValue(1100);
-			await waitFor(() =>
-				expect(latestSession().traversal?.position.y).toBeGreaterThan(0.1),
+			// Deliver a render before the next 16 ms timer. The first frame after
+			// the deadline must already interpolate the next diagonal segment.
+			now.mockReturnValue(latestSession().nextMoveAt + 8);
+			act(() => runLatestAnimationFrame());
+			expect(latestSession().traversal?.position.y).toBeGreaterThan(0.1);
+			const display = JSON.parse(
+				screen.getByLabelText("Three runtime viewport").parentElement?.dataset
+					.traversal ?? "{}",
+			);
+			expect(display.y).toBeGreaterThan(0);
+			expect(display.y).toBeLessThan(
+				latestSession().traversal?.position.y ?? 0,
 			);
 			expect(latestSession().traversal?.position.x).toBeCloseTo(
 				0.2 + 0.2 * Math.SQRT1_2,
@@ -852,7 +976,7 @@ describe("ThreeRuntimePanel", () => {
 		);
 		const canvas = screen.getByLabelText("Three runtime viewport");
 		fireEvent.pointerDown(canvas, { button: 0, clientX: 0, clientY: 120 });
-		relativeMouseMove(document, 90 / 0.22);
+		relativeMouseMove(document, -90 / 0.22);
 		now += 1000;
 		runLatestAnimationFrame();
 		fireEvent.keyDown(window, { key: "w" });
@@ -966,7 +1090,7 @@ describe("ThreeRuntimePanel", () => {
 		);
 	});
 
-	it("does not rebuild the Three scene for non-visual object state changes", async () => {
+	it("shows the authored currency when a container pays out without rebuilding the scene", async () => {
 		const project = makeProject({
 			areas: [
 				makeArea({
@@ -978,9 +1102,9 @@ describe("ThreeRuntimePanel", () => {
 			items: [
 				{
 					category: "currency",
-					id: "gold_coin",
+					id: "ferry-penny",
 					maxStack: 999,
-					name: "Gold Coin",
+					name: "Ferry Penny",
 					stackable: true,
 				},
 			],
@@ -989,7 +1113,7 @@ describe("ThreeRuntimePanel", () => {
 					blocksMovement: true,
 					category: "container",
 					defaultBehaviour: {
-						contents: [{ itemId: "gold_coin", quantity: 1 }],
+						contents: [{ itemId: "ferry-penny", quantity: 1 }],
 						once: true,
 						type: "container",
 					},
@@ -1015,6 +1139,7 @@ describe("ThreeRuntimePanel", () => {
 		await waitFor(() => {
 			expect(runtimeSpies.runRuntimeObjectBehaviour).toHaveBeenCalledTimes(1);
 		});
+		expect(screen.getByText("Ferry Penny: 1")).toBeInTheDocument();
 		expect(threeSpies.WebGLRenderer).toHaveBeenCalledTimes(
 			rendererCountAfterStartup,
 		);
@@ -1160,7 +1285,7 @@ describe("ThreeRuntimePanel", () => {
 	});
 
 	it("coalesces asset-load rebuilds and preserves cached imported resources", () => {
-		expect(threeRuntimeSource).toContain("assetStateChangeQueued");
+		expect(threeRuntimeSource).toContain("watchSceneAssetLoads");
 		expect(threeRuntimeSource).toContain(
 			"disposeResources: !renderResult.usedAsset",
 		);
@@ -1245,7 +1370,7 @@ describe("ThreeRuntimePanel", () => {
 });
 
 describe("RuntimePanel play modes", () => {
-	it("defaults to Phaser Play 2D and leaves that path available", () => {
+	it("loads Phaser when entering default 2D Play", async () => {
 		render(<RuntimePanel onClose={vi.fn()} project={makeProject()} />);
 
 		expect(screen.getByRole("button", { name: "Play 2D" })).toHaveClass(
@@ -1254,7 +1379,7 @@ describe("RuntimePanel play modes", () => {
 		expect(
 			screen.getByRole("button", { name: "Play 3D Experimental" }),
 		).toBeInTheDocument();
-		expect(phaserSpies.Game).toHaveBeenCalledTimes(1);
+		await waitFor(() => expect(phaserSpies.Game).toHaveBeenCalledTimes(1));
 	});
 
 	it("switches to the experimental Three.js runtime mode", async () => {
@@ -1275,7 +1400,9 @@ describe("RuntimePanel play modes", () => {
 });
 
 function latestSession(): import("../runtimeSession").RuntimeSessionState {
-	return runtimeSpies.sessionCreated.mock.calls.slice(-1)[0]![0];
+	const session = runtimeSpies.sessionCreated.mock.calls.slice(-1)[0]?.[0];
+	if (!session) throw new Error("Expected a runtime session");
+	return session;
 }
 
 function dialogueProject() {
@@ -1472,10 +1599,35 @@ describe("Three correctness boundaries", () => {
 	});
 });
 
-it("runs dialogue node cutscenes and cutscene-end rules before resuming the node", () => {
+it.each([
+	"legacy",
+	"skip",
+	"complete",
+])("resumes dialogue and cutscene-end rules after %s playback", (mode) => {
+	let now = 1000;
+	vi.spyOn(performance, "now").mockImplementation(() => now);
 	const project = dialogueProject();
 	project.cutscenes = [
-		{ id: "effect", name: "Effect", text: "A vision", backgroundImageId: "" },
+		{
+			id: "effect",
+			name: "Effect",
+			text: "A vision",
+			backgroundImageId: "",
+			...(mode !== "legacy" && {
+				cinematic: {
+					areaId: project.areas[0].id,
+					shots: [
+						{
+							durationMs: 100,
+							from: {
+								position: { x: 1, y: 3, z: 2 },
+								lookAt: { x: 1, y: 2, z: 0 },
+							},
+						},
+					],
+				},
+			}),
+		},
 	];
 	project.dialogues[0].nodes[0].actions = [
 		{ type: "play_cutscene", cutsceneId: "effect" },
@@ -1497,12 +1649,126 @@ it("runs dialogue node cutscenes and cutscene-end rules before resuming the node
 	expect(screen.queryByText("Welcome traveller")).not.toBeInTheDocument();
 	fireEvent.keyDown(window, { key: "f", code: "KeyF" });
 	expect(latestSession().nextAttackAt).toBe(0);
-	fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+	if (mode === "legacy") {
+		fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+	} else {
+		expect(
+			screen.getByRole("button", { name: "Skip cinematic" }),
+		).toBeInTheDocument();
+		act(() => runLatestAnimationFrame());
+		if (mode === "skip") fireEvent.keyDown(window, { key: "Escape" });
+		now += 800;
+		act(() => runLatestAnimationFrame());
+	}
 	expect(screen.getByText("Welcome traveller")).toBeInTheDocument();
+	expect(screen.queryByText("A vision")).not.toBeInTheDocument();
 	expect(latestSession().runtimeState.flags).toMatchObject({
 		vision_ended: true,
 		after_vision: true,
 	});
+});
+
+it.each([
+	"quest completion",
+	"event interaction",
+])("plays a timed cinematic from %s and resumes the shared action flow", (trigger) => {
+	let now = 1000;
+	vi.spyOn(performance, "now").mockImplementation(() => now);
+	const project = makeProject();
+	const playCutscene = { type: "play_cutscene", cutsceneId: "vision" } as const;
+	project.cutscenes = [
+		{
+			id: "vision",
+			name: "Vision",
+			text: "Fallback",
+			backgroundImageId: "",
+			cinematic: {
+				areaId: project.areas[0].id,
+				shots: [
+					{
+						durationMs: 100,
+						from: {
+							position: { x: 1, y: 3, z: 2 },
+							lookAt: { x: 1, y: 2, z: 0 },
+						},
+					},
+				],
+				cues: [
+					{
+						type: "subtitle",
+						startMs: 100,
+						durationMs: 300,
+						speaker: "Keeper",
+						text: "Timed line",
+					},
+				],
+			},
+		},
+	];
+	project.rules = [
+		{
+			id: "after",
+			name: "After",
+			enabled: true,
+			runPolicy: "always",
+			trigger: { type: "on_cutscene_end", cutsceneId: "vision" },
+			actions: [{ type: "change_variable", variable: "played", amount: 1 }],
+		},
+	];
+	if (trigger === "quest completion") {
+		project.gameState.flags.ready = true;
+		project.quests = [
+			{
+				id: "watch",
+				name: "Watch",
+				status: "active",
+				objectiveMode: "sequence",
+				objectives: [
+					{
+						id: "ready",
+						description: "Prepare",
+						condition: { type: "flag", flag: "ready", value: true },
+					},
+				],
+				completionActions: [
+					playCutscene,
+					{ type: "set_flag", flag: "rewarded", value: true },
+				],
+			},
+		];
+	} else {
+		project.areas[0].eventBlocks.push({
+			id: "vision-trigger",
+			name: "Trigger",
+			x: 0,
+			y: 0,
+			tag: "",
+			kind: "trigger",
+			interaction: { ...playCutscene, activationMode: "on_interact" },
+		});
+	}
+	render(<ThreeRuntimePanel project={project} onRestart={vi.fn()} />);
+	if (trigger === "event interaction") fireEvent.keyDown(window, { key: "e" });
+	const session = latestSession();
+	expect(screen.getByRole("dialog", { name: "Vision" })).toBeInTheDocument();
+	expect(screen.queryByText("Fallback")).not.toBeInTheDocument();
+	act(() => runLatestAnimationFrame());
+	now += 800;
+	act(() => runLatestAnimationFrame());
+	expect(screen.getByText(/^Keeper/)).toBeInTheDocument();
+	expect(screen.getByText(/Timed line/)).toBeInTheDocument();
+	expect(session.runtimeState.flags.rewarded).toBeUndefined();
+	fireEvent.keyDown(window, { key: "Escape" });
+	now += 800;
+	act(() => runLatestAnimationFrame());
+	expect(
+		screen.queryByRole("dialog", { name: "Vision" }),
+	).not.toBeInTheDocument();
+	expect(session.runtimeState.variables.played).toBe(1);
+	if (trigger === "quest completion")
+		expect(session.runtimeState.flags.rewarded).toBe(true);
+	fireEvent.keyDown(window, { key: "ArrowRight" });
+	expect(session.playerPosition).toEqual({ x: 1, y: 0 });
 });
 
 it.each([
@@ -1591,7 +1857,7 @@ it.each([
 	render(<ThreeRuntimePanel project={dialogueProject()} onRestart={vi.fn()} />);
 	const tick = intervals.mock.calls.find(
 		(call) => call[1] === 50,
-	)![0] as () => void;
+	)?.[0] as () => void;
 	if (modal === "dialogue") fireEvent.keyDown(window, { key: "e" });
 	else latestSession().activeShopId = "store";
 	runtimeSpies.tickRuntimeNpcs.mockClear();
@@ -1606,13 +1872,15 @@ it.each([
 	expect(runtimeSpies.tickRuntimeNpcs).toHaveBeenCalledTimes(1);
 });
 
-it("offers Continue or New Game, preserves the slot until explicit replacement, and restores silently", () => {
+it("offers Continue after rule folder edits, preserves the slot until explicit replacement, and restores silently", () => {
 	const project = makeProject();
 	const s = createRuntimeSession(project);
 	s.playerPosition = { x: 1, y: 2 };
 	s.runtimeState.variables.progress = 42;
 	const saved = createGameSave(project, s);
 	storeGameSave(project, saved, localStorage);
+	project.ruleGroups[0].collapsed = !project.ruleGroups[0].collapsed;
+	project.ruleGroups[0].name = "Renamed folder";
 	const before = JSON.stringify(project);
 	const first = render(
 		<RuntimePanel project={project} onClose={vi.fn()} initialMode="3d" />,
@@ -1698,10 +1966,10 @@ it("restores fractional traversal coordinates before the first Three scene build
 				saveSessionRef={saveSessionRef}
 			/>,
 		);
-		expect(saveSessionRef.current!().traversal?.position).toEqual(
+		expect(saveSessionRef.current?.().traversal?.position).toEqual(
 			s.traversal.position,
 		);
-		expect(saveSessionRef.current!().nextMoveAt).toBe(0);
+		expect(saveSessionRef.current?.().nextMoveAt).toBe(0);
 		act(() => runLatestAnimationFrame());
 		const camera = readCameraFeel();
 		for (const part of ["lookAt", "position"])
@@ -1719,10 +1987,10 @@ it("restores fractional traversal coordinates before the first Three scene build
 });
 
 function readCameraFeel() {
-	return JSON.parse(
-		document.querySelector<HTMLElement>(".three-runtime-host")!.dataset
-			.cameraFeel!,
-	);
+	const cameraFeel = document.querySelector<HTMLElement>(".three-runtime-host")
+		?.dataset.cameraFeel;
+	if (cameraFeel === undefined) throw new Error("Expected camera feel data");
+	return JSON.parse(cameraFeel);
 }
 
 it.each([
@@ -1740,7 +2008,7 @@ it.each([
 	// Locked relative motion has no HUD hit testing or screen position.
 	relativeMouseMove(
 		document,
-		90 / 0.22,
+		-90 / 0.22,
 		(pitch - p.camera.three.pitchDegrees) / 0.18,
 	);
 	for (let i = 0; i < 4; i++) {
@@ -1962,7 +2230,7 @@ it.each([
 	);
 	const tick = intervals.mock.calls.find(
 		(call) => call[1] === 50,
-	)![0] as () => void;
+	)?.[0] as () => void;
 	const session = latestSession();
 	const builds = getRuntimeDiagnosticsSnapshot().scene.buildCount;
 	const renderers = threeSpies.WebGLRenderer.mock.calls.length;
@@ -2048,6 +2316,7 @@ function mockCombatActors(deathAvailable = true) {
 			dispose: vi.fn(),
 			refresh: vi.fn(),
 			triggerAttack: vi.fn(),
+			triggerNpcAttack: vi.fn(),
 			syncBowDraw: vi.fn(),
 			triggerHit: vi.fn(),
 			triggerInteraction: vi.fn(() => false),
@@ -2439,7 +2708,9 @@ it.each([
 	const intervals = vi.spyOn(window, "setInterval"),
 		controllers = mockCombatActors(),
 		p = animatedCombatProject();
-	p.areas[0].npcs[0].enemyBehaviour!.contactDamage = damage;
+	const enemy = p.areas[0].npcs[0].enemyBehaviour;
+	if (!enemy) throw new Error("Expected a combat NPC");
+	enemy.contactDamage = damage;
 	p.items = [{ ...BOW_ITEM }];
 	p.gameState.inventory = { bow: 1 };
 	render(<ThreeRuntimePanel project={p} onRestart={vi.fn()} />);
@@ -2448,7 +2719,7 @@ it.each([
 	fireEvent.keyDown(window, { key: "Escape" });
 	fireEvent.keyDown(window, { key: "f", code: "KeyF" });
 	expect(latestSession().bowDraw).toBeDefined();
-	const tick = intervals.mock.calls.find((c) => c[1] === 50)![0] as () => void;
+	const tick = intervals.mock.calls.find((c) => c[1] === 50)?.[0] as () => void;
 	act(() => tick());
 	now += 2000;
 	act(() => tick());
@@ -2485,25 +2756,25 @@ it("maps Three Space to a real jump, F to attack and Shift to sprint without reb
 		before = getRuntimeDiagnosticsSnapshot();
 	fireEvent.keyDown(window, { key: "Shift", code: "ShiftLeft" });
 	fireEvent.keyDown(window, { key: "ArrowRight", code: "ArrowRight" });
-	expect(session.traversal!.motion.sprinting).toBe(true);
-	const sampler = session.traversal!.world.sampler;
+	expect(session.traversal?.motion.sprinting).toBe(true);
+	const sampler = session.traversal?.world.sampler;
 	fireEvent.keyDown(window, { key: " ", code: "Space" });
-	expect(session.traversal!.motion.phase).toBe("jump");
+	expect(session.traversal?.motion.phase).toBe("jump");
 	expect(session.nextAttackAt).toBe(0);
 	fireEvent.keyDown(window, { key: "f", code: "KeyF" });
 	expect(session.nextAttackAt).toBe(0);
 	now += 100;
 	act(() => runLatestAnimationFrame());
-	expect(session.traversal!.motion.height).toBeGreaterThan(
-		session.traversal!.position.height,
-	);
+	const traversal = session.traversal;
+	if (!traversal) throw new Error("Expected active traversal after jumping");
+	expect(traversal.motion.height).toBeGreaterThan(traversal.position.height);
 	fireEvent.keyUp(window, { key: "ArrowRight", code: "ArrowRight" });
 	fireEvent.keyUp(window, { key: "Shift", code: "ShiftLeft" });
 	for (let i = 0; i < 20; i++) {
 		now += 100;
 		act(() => runLatestAnimationFrame());
 	}
-	expect(session.traversal!.motion).toMatchObject({
+	expect(session.traversal?.motion).toMatchObject({
 		phase: "grounded",
 		verticalVelocity: 0,
 		sprinting: false,
@@ -2514,7 +2785,7 @@ it("maps Three Space to a real jump, F to attack and Shift to sprint without reb
 	expect(after.scene.buildCount).toBe(before.scene.buildCount);
 	expect(after.raf.activeLoopCount).toBe(1);
 	expect(threeSpies.WebGLRenderer).toHaveBeenCalledTimes(1);
-	expect(session.traversal!.world.sampler).toBe(sampler);
+	expect(session.traversal?.world.sampler).toBe(sampler);
 	expect(JSON.stringify(p)).toBe(authored);
 });
 
@@ -2555,8 +2826,8 @@ it("hands held legacy grid movement into sprint without another movement keydown
 	await act(async () => {
 		await new Promise((resolve) => setTimeout(resolve, 40));
 	});
-	expect(session.traversal!.position.x).toBeCloseTo(1.2);
-	expect(session.traversal!.motion.sprinting).toBe(true);
+	expect(session.traversal?.position.x).toBeCloseTo(1.2);
+	expect(session.traversal?.motion.sprinting).toBe(true);
 	fireEvent.blur(window);
 });
 
@@ -2628,7 +2899,7 @@ it("requires actual lock success, ignores unlocked motion and safely handles den
 			now += 1000;
 			act(() => runLatestAnimationFrame());
 		}
-		expect(readCameraFeel().yaw - initial).toBeCloseTo(sign * 1080, 2);
+		expect(readCameraFeel().yaw - initial).toBeCloseTo(-sign * 1080, 2);
 		expect(readCameraFeel().pitch).toBeCloseTo(sign === 1 ? 65 : -82);
 	}
 	act(() => exitLock()); // browser-driven loss, rather than runtime Escape

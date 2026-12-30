@@ -6,12 +6,14 @@ import {
 import type {
 	GameArea,
 	MapStructure,
+	MapTile,
 	MovementResult,
 	MovementRule,
 	ObjectBehaviour,
 	ObjectInstance,
 	PlayerConfig,
 } from "../types/game";
+import { blocksMapEntity } from "./mapCollision";
 
 function coversTile(structure: MapStructure, x: number, y: number): boolean {
 	return (
@@ -67,6 +69,8 @@ export type VehicleMovementConfig = Extract<
 >;
 
 export type MovementResolveOptions = {
+	/** A traversal world already indexes this area's terrain for floor probes. */
+	terrainAt?: (x: number, y: number) => MapTile | undefined;
 	// Runtime-only geometry profiles supersede their old single-cell footprints.
 	ignoredObjectIds?: ReadonlySet<string>;
 	walkableSurface?: boolean;
@@ -79,8 +83,16 @@ export type DismountSearchResult =
 	| { canDismount: true; x: number; y: number }
 	| { canDismount: false; reason: string };
 
-function terrainIdAt(area: GameArea, x: number, y: number): string | undefined {
-	return area.terrainTiles.find((tile) => tile.x === x && tile.y === y)?.tileId;
+function terrainIdAt(
+	area: GameArea,
+	x: number,
+	y: number,
+	terrainAt?: MovementResolveOptions["terrainAt"],
+): string | undefined {
+	const tile = terrainAt
+		? terrainAt(x, y)
+		: area.terrainTiles.find((tile) => tile.x === x && tile.y === y);
+	return tile?.tileId;
 }
 
 function overlayIdAt(area: GameArea, x: number, y: number): string | undefined {
@@ -93,8 +105,9 @@ function resolveVehicleMovementAt(
 	x: number,
 	y: number,
 	vehicle: VehicleMovementConfig,
+	terrainAt?: MovementResolveOptions["terrainAt"],
 ): MovementResult {
-	const terrainId = terrainIdAt(area, x, y);
+	const terrainId = terrainIdAt(area, x, y, terrainAt);
 	if (!terrainId) {
 		return block("No tile.");
 	}
@@ -152,7 +165,10 @@ export function resolveMovementAt(
 
 		const preset = getStructurePreset(structure.structureId);
 		const rule = structure.movementRule ?? preset.movementRule;
-		return structure.blocksMovement || rule.walkable === false;
+		return blocksMapEntity(
+			structure,
+			structure.blocksMovement || rule.walkable === false,
+		);
 	});
 
 	if (blockingStructure) {
@@ -173,7 +189,7 @@ export function resolveMovementAt(
 			return false;
 		}
 
-		return object.blocksMovement === true;
+		return blocksMapEntity(object, object.blocksMovement === true);
 	});
 
 	if (blockingObject) {
@@ -181,7 +197,8 @@ export function resolveMovementAt(
 	}
 
 	const blockingNpc = area.npcs.find(
-		(npc) => npc.blocksMovement && npc.x === x && npc.y === y,
+		(npc) =>
+			blocksMapEntity(npc, npc.blocksMovement) && npc.x === x && npc.y === y,
 	);
 	if (blockingNpc) {
 		return block("Blocked by NPC.");
@@ -190,14 +207,18 @@ export function resolveMovementAt(
 	// TODO: Add object layer movement rules when object placement becomes first-class.
 
 	if (options.activeVehicle) {
-		return resolveVehicleMovementAt(area, x, y, options.activeVehicle);
+		return resolveVehicleMovementAt(
+			area,
+			x,
+			y,
+			options.activeVehicle,
+			options.terrainAt,
+		);
 	}
 	if (options.walkableSurface) return allow();
 
-	const terrainTile = area.terrainTiles.find(
-		(tile) => tile.x === x && tile.y === y,
-	);
-	if (!terrainTile) {
+	const terrainId = terrainIdAt(area, x, y, options.terrainAt);
+	if (terrainId === undefined) {
 		return block("No tile.");
 	}
 
@@ -216,10 +237,10 @@ export function resolveMovementAt(
 		}
 	}
 
-	const terrain = getTerrainPreset(terrainTile.tileId);
+	const terrain = getTerrainPreset(terrainId);
 	if (
 		terrain.movementRule.walkable === false ||
-		!player.canWalkOn.includes(terrainTile.tileId)
+		!player.canWalkOn.includes(terrainId)
 	) {
 		return block(`Blocked by ${terrain.label}.`, terrain.movementRule);
 	}
@@ -253,7 +274,10 @@ function isBlockedForDismount(area: GameArea, x: number, y: number): boolean {
 
 		const preset = getStructurePreset(structure.structureId);
 		const rule = structure.movementRule ?? preset.movementRule;
-		return structure.blocksMovement || rule.walkable === false;
+		return blocksMapEntity(
+			structure,
+			structure.blocksMovement || rule.walkable === false,
+		);
 	});
 
 	if (blockingStructure) {
@@ -263,14 +287,16 @@ function isBlockedForDismount(area: GameArea, x: number, y: number): boolean {
 	if (
 		area.objects.some(
 			(object) =>
-				object.blocksMovement === true && objectCoversTile(object, area, x, y),
+				blocksMapEntity(object, object.blocksMovement === true) &&
+				objectCoversTile(object, area, x, y),
 		)
 	) {
 		return true;
 	}
 
 	return area.npcs.some(
-		(npc) => npc.blocksMovement && npc.x === x && npc.y === y,
+		(npc) =>
+			blocksMapEntity(npc, npc.blocksMovement) && npc.x === x && npc.y === y,
 	);
 }
 
@@ -279,6 +305,8 @@ export function findDismountTile(
 	origin: { x: number; y: number },
 	facing: { x: number; y: number },
 	vehicle: VehicleMovementConfig,
+	canLand = (x: number, y: number) =>
+		canDismountAt(area, x, y, vehicle) && !isBlockedForDismount(area, x, y),
 ): DismountSearchResult {
 	const candidates = [
 		{ x: origin.x + facing.x, y: origin.y + facing.y },
@@ -296,11 +324,7 @@ export function findDismountTile(
 		}
 		seen.add(key);
 
-		if (!canDismountAt(area, candidate.x, candidate.y, vehicle)) {
-			continue;
-		}
-
-		if (!isBlockedForDismount(area, candidate.x, candidate.y)) {
+		if (canLand(candidate.x, candidate.y)) {
 			return { canDismount: true, x: candidate.x, y: candidate.y };
 		}
 	}

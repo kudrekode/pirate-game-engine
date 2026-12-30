@@ -1,0 +1,34 @@
+{
+	"asset": "Bracken, iron-grey road mare",
+	"blender": "5.2.0 LTS",
+	"joints": 20,
+	"restMatchesOriginal": true,
+	"saddleHeight": 1.52,
+	"riderPelvisHeight": 1.619,
+	"dimensionsMetres": {
+		"width": 0.825,
+		"length": 2.699,
+		"height": 2.143
+	},
+	"gaits": {
+		"HorseIdle": {
+			"seconds": 2.4,
+			"hoofTravelMetres": 0.0,
+			"saddleTravelMetres": 0.004
+		},
+		"HorseWalk": {
+			"seconds": 1.0,
+			"hoofTravelMetres": 0.1048,
+			"saddleTravelMetres": 0.0266
+		},
+		"HorseCanter": {
+			"seconds": 0.6,
+			"hoofTravelMetres": 0.1915,
+			"saddleTravelMetres": 0.078
+		}
+	},
+	"triangles": 63316,
+	"primitives": 13,
+	"textures": 4,
+	"sha256": "91d3d5d7781b52c16ffac307c9f780605274063e4c7c4422aea05a09f320e2ef"
+}

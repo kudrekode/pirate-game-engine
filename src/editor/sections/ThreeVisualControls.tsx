@@ -1,3 +1,4 @@
+import { Input, NativeSelect } from "@/components/ui/control";
 import {
 	getThreeVisualAssetDefinition,
 	listThreeVisualAssets,
@@ -10,6 +11,7 @@ import {
 	THREE_PLACEHOLDER_VISUAL_OPTIONS,
 } from "../../runtime/three/threeVisuals";
 import type {
+	AssetCreatorVariant,
 	CharacterGameAsset,
 	ThreePlaceholderVisualType,
 	ThreeVisualConfig,
@@ -17,6 +19,7 @@ import type {
 
 type ThreeVisualControlsProps = {
 	projectAssets?: CharacterGameAsset[];
+	variants?: AssetCreatorVariant[];
 	assetCategories?: ThreeVisualAssetCategory[];
 	inferredPlaceholderType: ThreePlaceholderVisualType;
 	onChange: (visual: ThreeVisualConfig) => void;
@@ -27,6 +30,7 @@ type ThreeVisualControlsProps = {
 
 export function ThreeVisualControls({
 	projectAssets,
+	variants,
 	assetCategories,
 	inferredPlaceholderType,
 	onChange,
@@ -34,7 +38,7 @@ export function ThreeVisualControls({
 	value,
 	showTransformControls = true,
 }: ThreeVisualControlsProps) {
-	const assets = listThreeVisualAssets(projectAssets).filter(
+	const assets = listThreeVisualAssets(projectAssets, variants).filter(
 		(asset) =>
 			asset.animationOnly !== true &&
 			(!assetCategories ||
@@ -46,7 +50,11 @@ export function ThreeVisualControls({
 		typeof value?.assetId === "string" && value.assetId.trim()
 			? value.assetId
 			: "";
-	const registeredAsset = getThreeVisualAssetDefinition(assetId, projectAssets);
+	const registeredAsset = getThreeVisualAssetDefinition(
+		assetId,
+		projectAssets,
+		variants,
+	);
 	const resolvedAsset = assets.find((asset) => asset.id === assetId);
 	const hasUnresolvedAsset = Boolean(assetId && !resolvedAsset);
 	const assetTransformDefaults = mode === "asset" ? resolvedAsset : undefined;
@@ -91,7 +99,7 @@ export function ThreeVisualControls({
 		<>
 			<label>
 				Scale
-				<input
+				<Input
 					max={5}
 					min={0.1}
 					onChange={(event) =>
@@ -106,7 +114,7 @@ export function ThreeVisualControls({
 			</label>
 			<label>
 				Height offset
-				<input
+				<Input
 					max={5}
 					min={-5}
 					onChange={(event) =>
@@ -123,7 +131,7 @@ export function ThreeVisualControls({
 			</label>
 			<label>
 				Rotation offset
-				<input
+				<Input
 					max={360}
 					min={-360}
 					onChange={(event) =>
@@ -147,7 +155,7 @@ export function ThreeVisualControls({
 			<div className="form-grid compact">
 				<label>
 					Visual source
-					<select
+					<NativeSelect
 						onChange={(event) =>
 							updateMode(event.target.value as ThreeVisualConfig["mode"])
 						}
@@ -155,14 +163,14 @@ export function ThreeVisualControls({
 					>
 						<option value="placeholder">Placeholder</option>
 						<option value="asset">Asset</option>
-					</select>
+					</NativeSelect>
 				</label>
 			</div>
 			<div className="form-grid compact">
 				{mode === "placeholder" ? (
 					<label>
 						Placeholder type
-						<select
+						<NativeSelect
 							onChange={(event) =>
 								updateVisual({
 									placeholderType: event.target
@@ -176,12 +184,12 @@ export function ThreeVisualControls({
 									{option.label}
 								</option>
 							))}
-						</select>
+						</NativeSelect>
 					</label>
 				) : (
 					<label>
 						Asset
-						<select
+						<NativeSelect
 							disabled={assets.length === 0}
 							onChange={(event) =>
 								updateVisual({
@@ -200,7 +208,7 @@ export function ThreeVisualControls({
 									{asset.name}
 								</option>
 							))}
-						</select>
+						</NativeSelect>
 					</label>
 				)}
 				{showTransformControls && renderTransformControls()}

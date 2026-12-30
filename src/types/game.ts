@@ -35,8 +35,24 @@ export type MapEntityTransform = {
 	scale: { x: number; y: number; z: number };
 };
 
+export type MapCollisionProfile =
+	| "none"
+	| "solid"
+	| "walkable-floor"
+	| "trigger";
+
+export type MapSceneAppearance = {
+	hidden?: boolean;
+	locked?: boolean;
+	group?: string;
+	collision?: MapCollisionProfile;
+};
+
 export type GameProject = {
+	storyGraphs?: StoryGraph[];
 	characterAssets?: CharacterGameAsset[];
+	assetCreator?: AssetCreatorLibrary;
+	foliageBrush?: FoliageBrushSettings;
 	metadata: ProjectMetadata;
 	areas: GameArea[];
 	activeAreaId: string;
@@ -56,6 +72,153 @@ export type GameProject = {
 	objects: ObjectDefinition[];
 	ruleGroups: RuleGroup[];
 	rules: GameRule[];
+};
+
+export type StoryMapTarget = {
+	type: "eventBlock" | "object" | "structure" | "pickup" | "npc";
+	id: string;
+};
+
+export type StoryMapPosition = {
+	areaId: string;
+	x: number;
+	y: number;
+	target?: StoryMapTarget;
+};
+
+export type StoryNodeData = {
+	newGame: Record<string, never>;
+	areaEnter: { areaId: string };
+	questStart: { questId: string };
+	questComplete: { questId: string };
+	flagChanged: { flagId: string };
+	mapEvent: { areaId: string; eventBlockId: string };
+	waitNpc: { areaId: string; npcId: string };
+	waitLocation: StoryMapPosition & { radius: number };
+	waitItem: { itemId: string };
+	waitEnemy: { areaId: string; npcId: string };
+	waitDialogueChoice: { dialogueId: string; nodeId: string; choiceId: string };
+	waitCinematic: { cinematicId: string };
+	delay: { seconds: number };
+	spawn: StoryMapPosition;
+	cinematic: { cinematicId: string };
+	startQuest: { questId: string };
+	completeQuest: { questId: string };
+	objective: { questId: string; objectiveId: string };
+	notify: { message: string };
+	setFlag: { flagId: string; value: boolean };
+	setVariable: { variableId: string; value: GameStateValue };
+	giveItem: { itemId: string; quantity: number };
+	teleport: StoryMapPosition;
+	hasItem: { itemId: string; quantity: number };
+	questState: { questId: string; status: QuestStatus };
+	flagSet: { flagId: string };
+	compareVariable: {
+		variableId: string;
+		operator: VariableComparisonOperator;
+		value: GameStateValue;
+	};
+	inArea: { areaId: string };
+	once: Record<string, never>;
+	end: Record<string, never>;
+};
+
+export type StoryNodeKind = keyof StoryNodeData;
+export type StoryNode = {
+	[K in StoryNodeKind]: {
+		id: string;
+		x: number;
+		y: number;
+		title?: string;
+		type: K;
+		data: StoryNodeData[K];
+	};
+}[StoryNodeKind];
+export type StoryEdge = {
+	id: string;
+	from: string;
+	to: string;
+	port: "next" | "true" | "false";
+};
+export type StoryGraph = {
+	id: string;
+	name: string;
+	kind: "opening" | "quest" | "event";
+	nodes: StoryNode[];
+	edges: StoryEdge[];
+};
+
+export type FoliageBrushSettings = {
+	palette: { assetId: string; weight: number }[];
+	radius: number;
+	density: number;
+	spacing: number;
+	seed: number;
+	minScale: number;
+	maxScale: number;
+	rotationVariation: number;
+	minHeight: number;
+	maxHeight: number;
+	maxSlope: number;
+	excludeWater: boolean;
+	excludeRoads: boolean;
+};
+
+export type AssetCreatorCategory =
+	| "Humans"
+	| "Animals"
+	| "Buildings"
+	| "Foliage"
+	| "Props";
+export type AssetCreatorVector = { x: number; y: number; z: number };
+export type AssetCreatorAttachment = {
+	assetId: string;
+	socket: string;
+	position: AssetCreatorVector;
+	rotation: AssetCreatorVector;
+	scale: number;
+};
+
+export type AssetCreatorVariant = {
+	id: string;
+	name: string;
+	baseAssetId: string;
+	forkedFromId?: string;
+	category: AssetCreatorCategory;
+	description: string;
+	constraint: "Constrained" | "Extended" | "Custom";
+	referenceImages: string[];
+	tint?: string;
+	scale: number;
+	pose: Record<string, AssetCreatorVector>;
+	attachment?: AssetCreatorAttachment;
+	effectId?: string;
+};
+
+export type AssetCreatorClip = {
+	id: string;
+	name: string;
+	sourceAssetId: string;
+	sourceClipName: string;
+	loop: boolean;
+	keys: { bone: string; time: number; rotation: AssetCreatorVector }[];
+};
+
+export type AssetCreatorEffect = {
+	id: string;
+	name: string;
+	type: "glow" | "fog" | "embers";
+	color: string;
+	intensity: number;
+	duration: number;
+	loop: boolean;
+	socket?: string;
+};
+
+export type AssetCreatorLibrary = {
+	variants: AssetCreatorVariant[];
+	clips: AssetCreatorClip[];
+	effects: AssetCreatorEffect[];
 };
 
 // Finalised source records only; renderer objects and preview URLs never enter a project.
@@ -88,6 +251,13 @@ export type GameAreaKind =
 	| "custom";
 
 export type AreaThemeConfig = {
+	atmosphere?:
+		| "clear-day"
+		| "golden-hour"
+		| "overcast"
+		| "moonlit"
+		| "blue-hour";
+	fog?: { enabled?: boolean; near?: number; far?: number };
 	primaryTerrainId?: string;
 	accentTerrainId?: string;
 	overlayId?: string;
@@ -167,6 +337,8 @@ export type EditorSelection =
 	| null;
 
 export type GameArea = {
+	/** Repeatable encounter, starting at the area's first spawn block. */
+	encounter?: { briefing: string; weaponItemId: string };
 	id: string;
 	name: string;
 	kind: GameAreaKind;
@@ -205,6 +377,7 @@ export type OverlayTile = {
 };
 
 export type MapStructure = {
+	scene?: MapSceneAppearance;
 	transform?: MapEntityTransform;
 	id: string;
 	structureId: string;
@@ -267,6 +440,7 @@ export type ObjectBehaviour =
 	  };
 
 export type ObjectInstance = {
+	scene?: MapSceneAppearance;
 	transform?: MapEntityTransform;
 	threeVisual?: ThreeVisualConfig;
 	id: string;
@@ -284,6 +458,7 @@ export type ObjectInstance = {
 };
 
 export type PickupObject = {
+	scene?: MapSceneAppearance;
 	transform?: MapEntityTransform;
 	id: string;
 	itemId: string;
@@ -352,9 +527,40 @@ export type EnemyBehaviour = {
 	chaseRadiusTiles: number;
 	returnToOrigin: boolean;
 	contactDamage?: number;
+	/** Cycles in authored order. A nonempty list replaces legacy contact damage. */
+	attacks?: EnemyAttack[];
+	weapon?: "sword" | "bow";
+	keepDistanceTiles?: number;
+	body?: { radius: number; height: number };
+	weaponAssetId?: string;
+	/** Frontal blade defence. A fresh threat beyond the cadence window starts a new sequence. */
+	swordTactics?: {
+		parryAfter: number;
+		reactionMs: number;
+		counterWindupMs: number;
+	};
+	guardWindup?: boolean;
+	staggerMs?: number;
+};
+
+export type EnemyAttack = {
+	label: string;
+	damage: number;
+	rangeTiles: number;
+	arcDegrees: number;
+	windupMs: number;
+	impactMs: number;
+	recoveryMs: number;
+	/** Optional names of embedded clips in the NPC's existing Three asset. */
+	windupClip?: string;
+	strikeClip?: string;
+	/** Ballistic shot along the heading committed at windup. */
+	arrowSpeed?: number;
+	unblockable?: boolean;
 };
 
 export type NPCInstance = {
+	scene?: MapSceneAppearance;
 	transform?: MapEntityTransform;
 	nameOverride?: string;
 	threeVisual?: ThreeVisualConfig;
@@ -399,6 +605,7 @@ export type MapOverlayFilter =
 	| "none";
 
 export type EventBlock = {
+	scene?: MapSceneAppearance;
 	transform?: MapEntityTransform;
 	id: string;
 	name: string;
@@ -472,6 +679,112 @@ export type PlayerCombatStats = {
 	attackCooldownMs: number;
 };
 
+/** Map grid x/z, with y measured in metres above the scene's zero plane. */
+export type CinematicCamera = {
+	position: { x: number; y: number; z: number };
+	lookAt: { x: number; y: number; z: number };
+};
+
+export const CINEMATIC_ACTOR_ANIMATIONS = [
+	"idle",
+	"walk",
+	"run",
+	"interact",
+	"pickup",
+	"attack",
+] as const;
+export type CinematicActorAnimation =
+	(typeof CINEMATIC_ACTOR_ANIMATIONS)[number];
+
+type CinematicCueTime = {
+	id?: string;
+	/** Storyboard cues follow this shot when its position or duration changes. */
+	shotId?: string;
+	/** Milliseconds relative to the start of the first shot. */
+	startMs: number;
+	durationMs: number;
+};
+
+export type CinematicSubtitleCue = CinematicCueTime & {
+	type: "subtitle";
+	speakerId?: string;
+	speaker?: string;
+	text: string;
+};
+
+export type CinematicActorCue = CinematicCueTime & {
+	type: "actor";
+	/** An NPC placement in this area, or runtime_player. */
+	actorId: string;
+	animation?: CinematicActorAnimation;
+	/** Map grid point to face for this cue. */
+	face?: { x: number; z: number };
+};
+
+export type CinematicAudioCue = CinematicCueTime & {
+	type: "audio";
+	url: string;
+	sourceName?: string;
+	volume?: number;
+	offsetMs?: number;
+	fadeInMs?: number;
+	fadeOutMs?: number;
+};
+
+export type CinematicCue =
+	| CinematicSubtitleCue
+	| CinematicActorCue
+	| CinematicAudioCue;
+
+export const CINEMATIC_SHOT_PRESETS = [
+	"establishing",
+	"close-up",
+	"over-shoulder",
+	"two-shot",
+	"detail",
+	"reveal",
+	"current-view",
+] as const;
+
+export type CinematicShotPreset = (typeof CINEMATIC_SHOT_PRESETS)[number];
+
+export type CinematicShot = {
+	id?: string;
+	preset?: CinematicShotPreset;
+	targetId?: string;
+	secondaryTargetId?: string;
+	durationMode?: "auto" | "manual";
+	durationMs: number;
+	from: CinematicCamera;
+	to?: CinematicCamera;
+	fov?: number;
+	ease?: "smooth" | "linear";
+	positionOffset?: CinematicCamera["position"];
+	lookAtOffset?: CinematicCamera["lookAt"];
+	trackingOrigin?: CinematicCamera["lookAt"];
+	clearance?: boolean;
+};
+
+/** Reserved authored performance data for rigs with a facial profile. */
+export type CinematicFaceTrack = {
+	actorId: string;
+	frames: {
+		timeMs: number;
+		viseme?: string;
+		morphs?: Record<string, number>;
+	}[];
+};
+
+export type CinematicSequence = {
+	areaId: string;
+	shots: CinematicShot[];
+	cues?: CinematicCue[];
+	castIds?: string[];
+	/** Visual-only mark for the player during shots. Uses map coordinates. */
+	playerMark?: { x: number; y: number };
+	faceTracks?: CinematicFaceTrack[];
+};
+
 export type Cutscene = {
 	id: string;
 	name: string;
@@ -479,6 +792,7 @@ export type Cutscene = {
 	portraitImageId?: string;
 	speakerName?: string;
 	text: string;
+	cinematic?: CinematicSequence;
 };
 
 export type DialogueDefinition = {
@@ -568,6 +882,16 @@ export type InventoryState = {
 	items: Record<string, number>;
 };
 
+export type MeleeProfile = {
+	activeMs?: number;
+	weaponAssetId?: string;
+	damage: number;
+	reachTiles: number;
+	impactMs: number;
+	cooldownMs: number;
+	parryMs: number;
+};
+
 export type ItemDefinition = {
 	id: string;
 	name: string;
@@ -575,6 +899,7 @@ export type ItemDefinition = {
 	category: "key" | "currency" | "consumable" | "quest" | "misc" | "weapon";
 	/** Optional behaviour reference; ordinary items carry no combat fields. */
 	weapon?: "sword" | "bow";
+	melee?: MeleeProfile;
 	iconId?: string;
 	stackable: boolean;
 	maxStack?: number;

@@ -7,6 +7,7 @@ import { defaultProject } from "../data/defaultProject";
 import { createDefaultPixelAssets } from "../data/mapVisuals";
 import { cloneProject, migrateProject } from "../data/migrateProject";
 import { backgroundPresets, portraitPresets } from "../data/presets";
+import { readProjectJson } from "../data/projectImport";
 import { adjustTerrainHeight, setTerrainHeight } from "../data/terrainHeight";
 import { resolveNPCInstance } from "../runtime/npcResolver";
 import type {
@@ -48,6 +49,7 @@ export type MapPaletteSelection =
 export type EditorSource = {
 	section:
 		| "map"
+		| "assets"
 		| "dialogues"
 		| "quests"
 		| "items"
@@ -122,7 +124,7 @@ type ProjectStore = {
 	updateEventBlock: (id: string, patch: Partial<EventBlock>) => void;
 	deleteEventBlock: (id: string) => void;
 	updatePlayer: (patch: Partial<PlayerConfig>) => void;
-	addCutscene: () => string;
+	addCutscene: (initial?: Partial<Omit<Cutscene, "id">>) => string;
 	updateCutscene: (id: string, patch: Partial<Cutscene>) => void;
 	deleteCutscene: (id: string) => void;
 	addDialogue: () => string;
@@ -588,6 +590,10 @@ export const useProjectStore = create<ProjectStore>((set, get) => ({
 		const migratedProject = migrateProject(project);
 		set({
 			editorSelection: areaSelection(migratedProject),
+			mapPaletteSelection: { type: "none" },
+			requestedEditorSource: null,
+			requestedDialogueId: null,
+			storyFocusKey: "",
 			project: migratedProject,
 			projectContextId: makeId("project-context"),
 		});
@@ -630,7 +636,7 @@ export const useProjectStore = create<ProjectStore>((set, get) => ({
 			return false;
 		}
 
-		const project = migrateProject(JSON.parse(raw));
+		const project = readProjectJson(raw);
 		set({
 			editorSelection: areaSelection(project),
 			project,
@@ -1361,7 +1367,7 @@ export const useProjectStore = create<ProjectStore>((set, get) => ({
 			},
 		})),
 
-	addCutscene: () => {
+	addCutscene: (initial) => {
 		const index = get().project.cutscenes.length + 1;
 		const id = makeId("cutscene");
 
@@ -1378,6 +1384,7 @@ export const useProjectStore = create<ProjectStore>((set, get) => ({
 							state.project.player.cutscenePortraitId ?? portraitPresets[0]?.id,
 						speakerName: state.project.player.name,
 						text: "New dialogue text.",
+						...initial,
 					},
 				],
 			},

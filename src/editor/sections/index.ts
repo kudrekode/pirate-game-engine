@@ -1,3 +1,10 @@
+import {
+	Boxes,
+	Clapperboard,
+	type LucideIcon,
+	Map as MapIcon,
+	Waypoints,
+} from "lucide-react";
 import type { ComponentType } from "react";
 import { CameraEditor } from "./CameraEditor";
 import { CharacterEditor } from "./CharacterEditor";
@@ -16,6 +23,7 @@ import { ThreeDPreview } from "./ThreeDPreview";
 
 export type EditorSectionId =
 	| "story"
+	| "story-relationships"
 	| "map"
 	| "character"
 	| "camera"
@@ -37,6 +45,40 @@ export type EditorSectionConfig = {
 	component: ComponentType;
 };
 
+export type WorkspaceId = EditorSectionId | "assets";
+
+export const primaryWorkspaces = [
+	{
+		id: "assets",
+		label: "Asset Creator",
+		description: "Asset library, rigs, animations, effects and variants.",
+		icon: Boxes,
+	},
+	{
+		id: "cutscenes",
+		label: "Cinematics",
+		description: "Camera shots, actors, dialogue and audio.",
+		icon: Clapperboard,
+	},
+	{
+		id: "map",
+		label: "Map Editor",
+		description: "Terrain, object placement and world settings.",
+		icon: MapIcon,
+	},
+	{
+		id: "story",
+		label: "Story",
+		description: "Story relationships, branching quests and game state.",
+		icon: Waypoints,
+	},
+] as const satisfies readonly {
+	id: WorkspaceId;
+	label: string;
+	description: string;
+	icon: LucideIcon;
+}[];
+
 export const editorSections: EditorSectionConfig[] = [
 	{
 		id: "map",
@@ -47,8 +89,14 @@ export const editorSections: EditorSectionConfig[] = [
 	{
 		id: "story",
 		label: "Story",
+		description: "Author executable story graphs and reference game state.",
+		component: StoryWorkspace,
+	},
+	{
+		id: "story-relationships",
+		label: "Story Relationships",
 		description:
-			"Understand story relationships and open their owning editors.",
+			"Inspect existing quests, dialogue, rules and their references.",
 		component: StoryWorkspace,
 	},
 	{
@@ -129,3 +177,8 @@ export const editorSections: EditorSectionConfig[] = [
 		component: ThreeDPreview,
 	},
 ];
+
+export const secondaryWorkspaces = editorSections.filter(
+	(section) =>
+		!primaryWorkspaces.some((workspace) => workspace.id === section.id),
+);

@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { BOW } from "../../data/bow";
+import type { CinematicActorAnimation } from "../../types/game";
 import { requestThreeVisualAssetAnimationClip } from "./threeVisualAssetLoader";
 import {
 	getThreeVisualAssetDefinition,
@@ -13,6 +14,7 @@ export type CharacterAnimationContext = {
 	defeated: boolean;
 	moving: boolean;
 	sprinting?: boolean;
+	seated?: boolean;
 	airborne?: boolean;
 	movementPhase?: "grounded" | "jump" | "fall" | "land";
 	movementSpeed?: number;
@@ -41,15 +43,27 @@ export type ThreeCharacterAnimationController = {
 	/** Available only after a loaded, finite death action has started. */
 	getDefeatPlayback: () => { duration: number; finished: boolean } | undefined;
 	refresh: () => void;
+	setCinematicAnimation?: (
+		animation: CinematicActorAnimation | undefined,
+		cueKey?: number,
+		previewSeconds?: number,
+	) => void;
 	sync: (context: CharacterAnimationContext) => void;
 	syncBowDraw: (charge: number | undefined) => void;
-	triggerAttack: (variant?: "sword" | "bow") => void;
-	triggerHit: () => void;
+	triggerAttack: (variant?: "sword" | "bow", impactMs?: number) => void;
+	triggerNpcAttack: (clip: string, durationMs?: number) => void;
+	syncSwordReady?: (raised: boolean, windupMs?: number) => void;
+	triggerGuardImpact?: () => void;
+	triggerHit: (interrupt?: boolean) => void;
 	triggerInteraction: (state: "interact" | "pickup") => boolean;
 	update: (deltaSeconds: number) => void;
 };
 
 const TRANSITION_SECONDS = 0.12;
+// GoldenSword_Attack_V1 loads the shoulder at 0.15 s and delivers at 0.30 s.
+const SWORD_LOAD_SECONDS = 0.15;
+const SWORD_CONTACT_SECONDS = 0.3;
+type AttackClipKey = `npc:${string}`;
 const preparedClipCache = new Map<string, THREE.AnimationClip>();
 
 function getTrackTargetName(trackName: string): string | undefined {
@@ -97,6 +111,45 @@ function getPreparedClipCacheKey(assetId: string, clipName: string): string {
 	return `${assetId}:${clipName}`;
 }
 
+/** The baked gait closes on a duplicate pose. Blender gave the first and
+ * last samples flat handles, stopping every limb together once per stride.
+ * Join the two adjacent slopes on the playback copy. Keep genuine turning
+ * points flat and every authored pose, contact time and interior handle intact. */
+function joinBakedGaitTangents(clip: THREE.AnimationClip) {
+	for (const track of clip.tracks) {
+		const { times, values } = track;
+		const stride = track.getValueSize();
+		// glTF cubic TRS keys contain three tuples: in-tangent, pose, out-tangent.
+		if (times.length < 3 || (stride !== 9 && stride !== 12)) continue;
+		const size = stride / 3;
+		const last = (times.length - 1) * stride;
+		const incomingDt = times[times.length - 1] - times[times.length - 2];
+		const outgoingDt = times[1] - times[0];
+		if (incomingDt <= 0 || outgoingDt <= 0) continue;
+		for (let axis = 0; axis < size; axis++) {
+			const firstPose = size + axis;
+			const lastPose = last + firstPose;
+			if (
+				Math.abs(values[firstPose] - values[lastPose]) > 1e-5 ||
+				values[last + axis] !== 0 ||
+				values[2 * size + axis] !== 0
+			)
+				continue;
+			const incoming =
+				(values[lastPose] - values[lastPose - stride]) / incomingDt;
+			const outgoing =
+				(values[firstPose + stride] - values[firstPose]) / outgoingDt;
+			// The harmonic mean avoids overshooting a slow contact on either side.
+			const tangent =
+				incoming * outgoing > 0
+					? (2 * incoming * outgoing) / (incoming + outgoing)
+					: 0;
+			values[last + axis] = tangent;
+			values[2 * size + axis] = tangent;
+		}
+	}
+}
+
 /**
  * Patchbeard sources animate the Hips bone, including horizontal movement.
  * The wrapper remains runtime-positioned, so prepared clips freeze only the
@@ -123,6 +176,12 @@ export function prepareThreeCharacterAnimationClip(
 	if (!prepared) {
 		prepared = clip.clone();
 		neutralizeHorizontalRootMotion(prepared);
+		if (
+			(assetId === "golden-reference-quaternius-walk-baked-v1" &&
+				clip.name === "GoldenReference_Walk_InPlace") ||
+			(assetId === "mere-horse" && clip.name === "HorseWalk")
+		)
+			joinBakedGaitTangents(prepared);
 		preparedClipCache.set(cacheKey, prepared);
 	}
 	return { clip: prepared, status: "prepared" };
@@ -142,6 +201,7 @@ export function resolveCharacterAnimationState(
 	if (context.defeated) {
 		return "defeated";
 	}
+	if (context.seated) return "ride";
 	if (context.hitRequested) {
 		return "hit";
 	}
@@ -156,13 +216,6 @@ export function resolveCharacterAnimationState(
 	return context.moving ? (context.sprinting ? "run" : "walk") : "idle";
 }
 
-function getSourceAssetId(
-	asset: ThreeVisualAssetDefinition,
-	state: CharacterAnimationSemanticState,
-): string | undefined {
-	return asset.animations?.[state]?.assetId ?? asset.id;
-}
-
 function getAnimationMapping(
 	asset: ThreeVisualAssetDefinition,
 	state: CharacterAnimationSemanticState,
@@ -174,16 +227,18 @@ export function createThreeCharacterAnimationController({
 	asset,
 	root,
 	attackVariants,
+	npcAttackClips = [],
 }: {
 	asset: ThreeVisualAssetDefinition;
 	root: THREE.Object3D;
 	attackVariants?: Partial<
 		Record<"sword" | "bow", { assetId?: string; clipName: string }>
 	>;
+	npcAttackClips?: string[];
 }): ThreeCharacterAnimationController {
 	const mixer = new THREE.AnimationMixer(root);
 	const actions = new Map<
-		CharacterAnimationSemanticState | "sword" | "bow",
+		CharacterAnimationSemanticState | "sword" | "bow" | "ward" | AttackClipKey,
 		THREE.AnimationAction
 	>();
 	const loadingSourceIds = new Set<string>();
@@ -208,8 +263,14 @@ export function createThreeCharacterAnimationController({
 	let incompatibleClipCount = 0;
 	let oneShotActionsTriggered = 0;
 	let disposed = false;
-	let attackVariant: "sword" | "bow" | undefined;
+	let attackVariant: "sword" | "bow" | "ward" | AttackClipKey | undefined;
+	let npcAttackDurationMs: number | undefined;
+	let swordReady = false;
+	let loadSeconds = 0;
 	let bowDrawCharge: number | undefined;
+	let cinematicAnimation: CinematicActorAnimation | undefined;
+	let cinematicCueKey: number | undefined;
+	let playingCinematicAnimation = false;
 
 	const reportIssueOnce = (key: string, type: "missing" | "incompatible") => {
 		if (reportedIssueKeys.has(key)) {
@@ -226,49 +287,68 @@ export function createThreeCharacterAnimationController({
 	const applySemanticState = (
 		nextState: CharacterAnimationSemanticState,
 		forceRestart = false,
+		cinematic = false,
+		cut = false,
 	) => {
 		const fallback =
-			nextState === "run"
-				? "walk"
-				: nextState === "jump" || nextState === "fall"
-					? "idle"
-					: nextState === "land"
-						? currentContext.moving
-							? currentContext.sprinting && actions.has("run")
-								? "run"
-								: "walk"
-							: "idle"
-						: undefined;
+			nextState === "ride"
+				? "idle"
+				: nextState === "run"
+					? "walk"
+					: nextState === "jump" || nextState === "fall"
+						? "idle"
+						: nextState === "land"
+							? currentContext.moving
+								? currentContext.sprinting && actions.has("run")
+									? "run"
+									: "walk"
+								: "idle"
+							: undefined;
 		const nextAction =
-			(nextState === "attack" && attackVariant
+			(!cinematic && nextState === "attack" && attackVariant
 				? actions.get(attackVariant)
 				: undefined) ??
 			actions.get(nextState) ??
 			(fallback ? actions.get(fallback) : undefined);
+		const gaitSpeed =
+			nextState === "walk" || nextState === "run"
+				? asset.gaitSpeeds?.[nextState]
+				: undefined;
 		const rate =
+			!cinematic &&
 			(nextState === "walk" || nextState === "run") &&
 			currentContext.movementSpeed
 				? Math.max(
 						0.8,
 						Math.min(
-							1.2,
+							gaitSpeed ? 1.6 : 1.2,
 							currentContext.movementSpeed /
-								(nextState === "run" ? 7.64 : 4.63),
+								(gaitSpeed ?? (nextState === "run" ? 7.64 : 4.63)),
 						),
 					)
-				: 1;
+				: !cinematic &&
+						nextState === "attack" &&
+						npcAttackDurationMs &&
+						nextAction
+					? (nextAction.getClip().duration * 1000) / npcAttackDurationMs
+					: 1;
 		nextAction?.setEffectiveTimeScale(rate);
 		if (
-			semanticState === nextState &&
 			activeAction === nextAction &&
-			!forceRestart
+			!forceRestart &&
+			(semanticState === nextState ||
+				// A rig without a run clip uses the same walk action at both speeds.
+				(semanticState === "walk" && nextState === "run") ||
+				(semanticState === "run" && nextState === "walk"))
 		) {
+			semanticState = nextState;
 			return;
 		}
 		semanticState = nextState;
 		if (!nextAction) {
 			// Assets without an authored idle mapping keep their bind/rest pose.
-			activeAction?.fadeOut(TRANSITION_SECONDS);
+			if (cut) activeAction?.stop();
+			else activeAction?.fadeOut(TRANSITION_SECONDS);
 			activeAction = undefined;
 			return;
 		}
@@ -289,28 +369,44 @@ export function createThreeCharacterAnimationController({
 		nextAction.clampWhenFinished = isOneShot;
 		nextAction.reset().play();
 		if (activeAction && activeAction !== nextAction) {
-			nextAction.crossFadeFrom(activeAction, TRANSITION_SECONDS, false);
+			if (cut) activeAction.stop();
+			else nextAction.crossFadeFrom(activeAction, TRANSITION_SECONDS, false);
 		}
 		activeAction = nextAction;
 	};
 
-	const syncResolvedState = () => {
+	const syncResolvedState = (restartCinematic = false, cut = false) => {
+		const cueAnimation =
+			cinematicAnimation &&
+			!currentContext.defeated &&
+			(actions.has(cinematicAnimation) ||
+				(cinematicAnimation === "run" && actions.has("walk")))
+				? cinematicAnimation
+				: undefined;
+		const modeChanged = Boolean(cueAnimation) !== playingCinematicAnimation;
+		playingCinematicAnimation = Boolean(cueAnimation);
 		applySemanticState(
-			resolveCharacterAnimationState({
-				...currentContext,
-				attackRequested:
-					oneShotState === "attack" || bowDrawCharge !== undefined,
-				hitRequested: oneShotState === "hit",
-				interactionRequested:
-					oneShotState === "interact" || oneShotState === "pickup"
-						? oneShotState
-						: undefined,
-			}),
+			cueAnimation ??
+				resolveCharacterAnimationState({
+					...currentContext,
+					attackRequested:
+						oneShotState === "attack" ||
+						bowDrawCharge !== undefined ||
+						swordReady,
+					hitRequested: oneShotState === "hit",
+					interactionRequested:
+						oneShotState === "interact" || oneShotState === "pickup"
+							? oneShotState
+							: undefined,
+				}),
+			modeChanged || (playingCinematicAnimation && restartCinematic),
+			playingCinematicAnimation,
+			cut,
 		);
 	};
 
 	const handleFinished = (event: { action?: THREE.AnimationAction }) => {
-		if (event.action !== activeAction) {
+		if (event.action !== activeAction || playingCinematicAnimation) {
 			return;
 		}
 		if (semanticState === "defeated") {
@@ -337,6 +433,7 @@ export function createThreeCharacterAnimationController({
 			"idle",
 			"walk",
 			"run",
+			"ride",
 			"jump",
 			"fall",
 			"land",
@@ -346,23 +443,35 @@ export function createThreeCharacterAnimationController({
 			"hit",
 			"defeated",
 			"sword",
+			"ward",
 			"bow",
+			...npcAttackClips.map((clip): AttackClipKey => `npc:${clip}`),
 		] as const) {
 			if (actions.has(state)) {
 				continue;
 			}
-			const mapping =
-				state === "sword" || state === "bow"
-					? attackVariants?.[state]
-					: getAnimationMapping(asset, state);
+			const embeddedAttack = state.startsWith("npc:");
+			const mapping = embeddedAttack
+				? {
+						clipName: state.slice(4),
+						assetId: asset.attackClipSources?.[state.slice(4)] ?? asset.id,
+					}
+				: state === "ward"
+					? asset.swordWard
+					: state === "sword" || state === "bow"
+						? attackVariants?.[state]
+						: getAnimationMapping(
+								asset,
+								state as CharacterAnimationSemanticState,
+							);
 			if (!mapping) {
 				continue;
 			}
-			const sourceAssetId =
-				state === "sword" || state === "bow"
-					? mapping.assetId
-					: getSourceAssetId(asset, state);
-			const sourceAsset = getThreeVisualAssetDefinition(sourceAssetId);
+			const sourceAssetId = mapping.assetId ?? asset.id;
+			const sourceAsset =
+				sourceAssetId === asset.id
+					? asset
+					: getThreeVisualAssetDefinition(sourceAssetId);
 			if (sourceAssetId) {
 				sourceAssetIds.add(sourceAssetId);
 			}
@@ -436,6 +545,7 @@ export function createThreeCharacterAnimationController({
 		getStats: () => ({
 			activeLoopingActions:
 				(semanticState === "idle" ||
+					semanticState === "ride" ||
 					semanticState === "walk" ||
 					semanticState === "run" ||
 					semanticState === "fall") &&
@@ -450,8 +560,9 @@ export function createThreeCharacterAnimationController({
 			sourceAssetIds: Array.from(sourceAssetIds).sort(),
 			activeClip: activeAction?.getClip().name,
 			clipTime: activeAction?.time,
-			bowPhase:
-				bowDrawCharge !== undefined
+			bowPhase: playingCinematicAnimation
+				? undefined
+				: bowDrawCharge !== undefined
 					? bowDrawCharge >= 1
 						? "hold"
 						: "draw"
@@ -460,9 +571,29 @@ export function createThreeCharacterAnimationController({
 						: undefined,
 		}),
 		refresh,
+		setCinematicAnimation: (animation, cueKey, previewSeconds) => {
+			if (disposed) return;
+			if (cinematicAnimation !== animation || cinematicCueKey !== cueKey) {
+				cinematicAnimation = animation;
+				cinematicCueKey = cueKey;
+				syncResolvedState(true, previewSeconds !== undefined);
+			}
+			if (previewSeconds !== undefined && activeAction) {
+				const duration = activeAction.getClip().duration;
+				activeAction.time =
+					activeAction.loop === THREE.LoopOnce
+						? Math.min(duration, previewSeconds)
+						: previewSeconds % (duration || 1);
+				mixer.update(0);
+			}
+		},
 		sync: (context) => {
 			if (disposed) return;
 			currentContext = context;
+			if (context.seated) {
+				oneShotState = undefined;
+				bowDrawCharge = undefined;
+			}
 			if (
 				context.airborne &&
 				(oneShotState === "interact" || oneShotState === "pickup")
@@ -478,6 +609,7 @@ export function createThreeCharacterAnimationController({
 		syncBowDraw: (charge) => {
 			if (disposed) return;
 			if (
+				playingCinematicAnimation ||
 				currentContext.defeated ||
 				currentContext.airborne ||
 				oneShotState === "hit" ||
@@ -490,6 +622,7 @@ export function createThreeCharacterAnimationController({
 			if (starting) {
 				oneShotState = undefined;
 				attackVariant = "bow";
+				npcAttackDurationMs = undefined;
 				applySemanticState("attack", true);
 			}
 			syncResolvedState();
@@ -503,23 +636,67 @@ export function createThreeCharacterAnimationController({
 				activeAction.paused = true;
 			}
 		},
-		triggerAttack: (variant) => {
+		syncSwordReady: (raised, windupMs) => {
+			const ready =
+				raised &&
+				!disposed &&
+				!playingCinematicAnimation &&
+				!currentContext.defeated &&
+				actions.has("sword");
+			const variant =
+				windupMs === undefined && actions.has("ward") ? "ward" : "sword";
+			if (ready === swordReady && (!ready || attackVariant === variant)) return;
+			swordReady = ready;
+			if (ready) {
+				oneShotState = undefined;
+				attackVariant = variant;
+				loadSeconds = windupMs ? windupMs / 1000 : 0;
+				npcAttackDurationMs = undefined;
+				applySemanticState("attack", true);
+				if (activeAction) {
+					activeAction.time =
+						variant === "ward" || loadSeconds ? 0 : SWORD_LOAD_SECONDS;
+					activeAction.paused = true;
+				}
+			} else {
+				if (activeAction) activeAction.paused = false;
+				syncResolvedState();
+			}
+		},
+		triggerGuardImpact: () => {
+			if (swordReady && attackVariant === "ward" && activeAction) {
+				activeAction.time = 0;
+				activeAction.paused = false;
+			}
+		},
+		triggerAttack: (variant, impactMs) => {
 			// A missing/unloaded attack has no mixer finished event. Keep locomotion
 			// alive and let the combat HUD present the hit/miss instead of latching.
 			if (
+				playingCinematicAnimation ||
 				currentContext.defeated ||
 				currentContext.airborne ||
-				oneShotState === "hit" ||
+				(oneShotState === "hit" && impactMs === undefined) ||
 				disposed ||
 				!actions.has("attack")
 			) {
 				return;
 			}
+			const fromReady = swordReady && attackVariant === "sword";
+			swordReady = false;
 			oneShotState = "attack";
 			bowDrawCharge = undefined;
 			attackVariant = variant;
+			const clip = actions.get("sword")?.getClip();
+			npcAttackDurationMs =
+				variant === "sword" && impactMs && clip
+					? (clip.duration * impactMs) /
+						(SWORD_CONTACT_SECONDS - (fromReady ? SWORD_LOAD_SECONDS : 0))
+					: undefined;
 			oneShotActionsTriggered += 1;
 			applySemanticState("attack", true);
+			if (fromReady && activeAction && variant === "sword")
+				activeAction.time = SWORD_LOAD_SECONDS;
 			if (
 				variant === "bow" &&
 				activeAction &&
@@ -527,9 +704,34 @@ export function createThreeCharacterAnimationController({
 			)
 				activeAction.time = BOW.drawPoseSeconds;
 		},
-		triggerHit: () => {
-			if (currentContext.defeated || disposed || !actions.has("hit")) return;
+		triggerNpcAttack: (clip, durationMs) => {
+			const key = `npc:${clip}` as const;
+			if (
+				disposed ||
+				playingCinematicAnimation ||
+				currentContext.defeated ||
+				!actions.has(key)
+			)
+				return;
+			oneShotState = "attack";
+			attackVariant = key;
+			npcAttackDurationMs = durationMs;
+			oneShotActionsTriggered += 1;
+			applySemanticState("attack", true);
+		},
+		triggerHit: (interrupt = false) => {
+			if (
+				playingCinematicAnimation ||
+				currentContext.defeated ||
+				(!interrupt &&
+					oneShotState === "attack" &&
+					attackVariant?.startsWith("npc:")) ||
+				disposed ||
+				!actions.has("hit")
+			)
+				return;
 			bowDrawCharge = undefined;
+			swordReady = false;
 			oneShotState = "hit";
 			oneShotActionsTriggered += 1;
 			applySemanticState("hit", true);
@@ -537,6 +739,7 @@ export function createThreeCharacterAnimationController({
 		triggerInteraction: (state) => {
 			if (
 				disposed ||
+				playingCinematicAnimation ||
 				currentContext.defeated ||
 				currentContext.airborne ||
 				oneShotState ||
@@ -551,6 +754,17 @@ export function createThreeCharacterAnimationController({
 		},
 		update: (deltaSeconds) => {
 			if (!disposed) {
+				if (
+					swordReady &&
+					loadSeconds &&
+					activeAction &&
+					attackVariant === "sword"
+				)
+					activeAction.time = Math.min(
+						SWORD_LOAD_SECONDS,
+						activeAction.time +
+							(deltaSeconds * SWORD_LOAD_SECONDS) / (loadSeconds * 0.78),
+					);
 				mixer.update(Math.max(0, deltaSeconds));
 			}
 		},

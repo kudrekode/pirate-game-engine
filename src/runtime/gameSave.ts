@@ -1,5 +1,7 @@
+import { storyNodeCatalogue } from "../story/storyCatalogue";
 import type {
 	GameProject,
+	MapSceneAppearance,
 	NPCAttributes,
 	PlayerVehicleState,
 	QuestStatus,
@@ -10,16 +12,33 @@ import {
 	createRuntimeSession,
 	type RuntimeSessionState,
 } from "./runtimeSession";
+import { initializeRuntimeStory, type StoryProgress } from "./storyRuntime";
 import { createRuntimeTraversal, createTraversalWorld } from "./traversal";
 import { getEquippedWeapon } from "./weaponRuntime";
 
 export const GAME_SAVE_PREFIX = "adventure-builder-game-save-v1:";
 export const MAX_GAME_SAVE_CHARS = 1_000_000;
 
+const MEREWATCH_CINEMATIC_REVISIONS = new Set([
+	"b322be3eaf2b95c65df6339b98c5173e",
+	"fc96310b3d257a05d7d1d3a9287fc864",
+]);
+const MEREWATCH_STORY_REVISION = "2338f6f927f069e5e4a36b9d5fa8cd63";
+const MEREWATCH_SAVE_SLOT = "66e4b756e72938db833b640eacc1aa73";
+
 // An exact authored-revision identity avoids assigning a new ID every time an old
-// JSON project is imported. Active editor area is a selection, not game identity.
+// JSON project is imported. Exclude editor selection, layout and rule organization.
 // FNV-1a 128 is an identity checksum, not a security/authentication mechanism.
 export function gameSaveProjectId(project: GameProject): string {
+	const fingerprint = projectFingerprint(project, false);
+	// Share the published Merewatch slot across its known revisions only.
+	return fingerprint === MEREWATCH_STORY_REVISION ||
+		MEREWATCH_CINEMATIC_REVISIONS.has(fingerprint)
+		? MEREWATCH_SAVE_SLOT
+		: fingerprint;
+}
+
+function projectFingerprint(project: GameProject, legacy: boolean): string {
 	const canonical = (value: unknown): string => {
 		if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
 		if (value && typeof value === "object")
@@ -30,19 +49,83 @@ export function gameSaveProjectId(project: GameProject): string {
 				.join(",")}}`;
 		return JSON.stringify(value);
 	};
-	const { activeAreaId: _selection, ...authored } = project;
-	// Layout edits are not a new playable revision; legacy projects hash identically.
+	const {
+		activeAreaId: _selection,
+		foliageBrush: _brush,
+		ruleGroups,
+		storyGraphs,
+		...authored
+	} = project;
+	const omitEditorSceneState = <T extends { scene?: MapSceneAppearance }>(
+		instance: T,
+	): T => {
+		if (!instance.scene?.locked && !instance.scene?.group) return instance;
+		const { locked: _locked, group: _group, ...scene } = instance.scene;
+		return {
+			...instance,
+			scene: Object.keys(scene).length ? scene : undefined,
+		};
+	};
+	authored.areas = authored.areas.map((area) => ({
+		...area,
+		objects: area.objects.map(omitEditorSceneState),
+		npcs: area.npcs.map(omitEditorSceneState),
+		structures: area.structures.map(omitEditorSceneState),
+		pickups: area.pickups.map(omitEditorSceneState),
+		eventBlocks: area.eventBlocks.map(omitEditorSceneState),
+	}));
 	authored.dialogues = authored.dialogues.map(
 		({ editorLayout: _layout, ...dialogue }) => dialogue,
 	);
-	let hash = 0x6c62272e07bb014262b821756295c58dn;
-	for (const byte of new TextEncoder().encode(canonical(authored))) {
-		hash = BigInt.asUintN(
-			128,
-			(hash ^ BigInt(byte)) * 0x1000000000000000000013bn,
+	if (!legacy)
+		authored.rules = authored.rules.map(
+			({ groupId: _folder, ...rule }) => rule,
 		);
+	// An empty folder list already had this fingerprint in older releases.
+	const revision = {
+		...authored,
+		ruleGroups: legacy ? ruleGroups : [],
+		...(storyGraphs?.length
+			? {
+					storyGraphs: storyGraphs.map(({ id, nodes, edges }) => ({
+						id,
+						nodes: nodes.map(
+							({ x: _x, y: _y, title: _title, ...node }) => node,
+						),
+						edges: edges.map(({ id: _id, ...edge }) => edge),
+					})),
+				}
+			: {}),
+	};
+	return fnv128(new TextEncoder().encode(canonical(revision)));
+}
+
+// The save format uses FNV-1a 128. Its prime is 2^88 + 315. Four little-endian
+// 32-bit words keep every product and carry exact within Number's 53-bit range.
+export function fnv128(bytes: Uint8Array): string {
+	let lo = 0x6295c58d,
+		midLo = 0x62b82175,
+		midHi = 0x07bb0142,
+		hi = 0x6c62272e;
+	const word = 2 ** 32;
+	for (const byte of bytes) {
+		const low = (lo ^ byte) >>> 0;
+		const p0 = low * 315;
+		const p1 = midLo * 315 + Math.floor(p0 / word);
+		const p2 = midHi * 315 + (low & 255) * 2 ** 24 + Math.floor(p1 / word);
+		hi =
+			(hi * 315 +
+				(midLo & 255) * 2 ** 24 +
+				(low >>> 8) +
+				Math.floor(p2 / word)) >>>
+			0;
+		lo = p0 >>> 0;
+		midLo = p1 >>> 0;
+		midHi = p2 >>> 0;
 	}
-	return hash.toString(16).padStart(32, "0");
+	return [hi, midHi, midLo, lo]
+		.map((value) => value.toString(16).padStart(8, "0"))
+		.join("");
 }
 
 export type GameSave = {
@@ -89,6 +172,7 @@ export type GameSave = {
 		objectPositions: { areaId: string; id: string; x: number; y: number }[];
 	};
 	shops: RuntimeSessionState["runtimeShopStocks"];
+	story?: StoryProgress;
 	progression: {
 		index: number;
 		waiting: RuntimeSessionState["waitingForTrigger"];
@@ -107,6 +191,7 @@ export function assertGameSaveSafe(
 		session.dialogue ||
 		session.pendingInteraction ||
 		session.activeShopId ||
+		session.story?.cursors.some((cursor) => cursor.playing) ||
 		session.runtimeQuestState.syncing ||
 		session.runtimePlayerHealth <= 0
 	)
@@ -121,9 +206,11 @@ export function createGameSave(
 ): GameSave {
 	assertGameSaveSafe(session);
 	const q = session.runtimeQuestState;
-	const traversal = session.playerVehicleState.active
-		? undefined
-		: session.traversal;
+	const traversal =
+		session.traversal?.grid.x === session.playerPosition.x &&
+		session.traversal.grid.y === session.playerPosition.y
+			? session.traversal
+			: undefined;
 	const save: GameSave = {
 		version: 1,
 		projectId: gameSaveProjectId(project),
@@ -183,6 +270,14 @@ export function createGameSave(
 			),
 		},
 		shops: session.runtimeShopStocks,
+		...(session.story
+			? {
+					story: {
+						cursors: session.story.cursors,
+						effects: session.story.effects,
+					},
+				}
+			: {}),
 		progression: {
 			index: session.progressionIndex,
 			waiting: session.waitingForTrigger,
@@ -290,6 +385,21 @@ const saveShape = shape({
 		),
 	}),
 	shops: record(record(count)),
+	story: optional(
+		shape({
+			cursors: list(
+				shape({
+					graphId: text,
+					entryId: text,
+					nodeId: optional(text),
+					status: oneOf("running", "waiting", "completed", "blocked"),
+					remainingMs: optional(number),
+					detail: optional(text),
+				}),
+			),
+			effects: list(shape({ graphId: text, nodeId: text })),
+		}),
+	),
 	progression: shape({
 		index: count,
 		waiting: (v) =>
@@ -313,9 +423,16 @@ export function parseGameSave(raw: string, project: GameProject): GameSave {
 	if (!saveShape(value))
 		throw new Error("Save game has an unsupported version or invalid format.");
 	const save = value as GameSave;
+	const projectId = gameSaveProjectId(project);
+	const legacyMerewatch =
+		projectId === MEREWATCH_SAVE_SLOT &&
+		(save.projectId === MEREWATCH_SAVE_SLOT ||
+			MEREWATCH_CINEMATIC_REVISIONS.has(save.projectId));
 	if (
-		save.projectId !== gameSaveProjectId(project) ||
-		save.projectVersion !== project.metadata.version
+		save.projectVersion !== project.metadata.version ||
+		(save.projectId !== projectId &&
+			!legacyMerewatch &&
+			save.projectId !== projectFingerprint(project, true))
 	)
 		throw new Error(
 			"Save game belongs to a different project or authored revision.",
@@ -324,6 +441,29 @@ export function parseGameSave(raw: string, project: GameProject): GameSave {
 		if (!condition)
 			throw new Error("Save game contains invalid progress or references.");
 	};
+	if (
+		legacyMerewatch &&
+		project.quests.some((quest) => quest.id === "beacon-trail") &&
+		!save.story &&
+		save.quests.statuses["beacon-trail"] === undefined
+	) {
+		valid(save.progression.index <= 1 && save.progression.waiting === null);
+		save.progression.index = 0;
+		save.quests.statuses["beacon-trail"] = "inactive";
+		// A legacy Continue never moves the player or replays a completed offer.
+		if (save.quests.statuses["last-watch"] === "inactive")
+			save.story = {
+				effects: [],
+				cursors: [
+					{
+						graphId: "beacon-trail",
+						entryId: "opening",
+						nodeId: "oswin-interaction",
+						status: "waiting",
+					},
+				],
+			};
+	}
 	const area = project.areas.find((a) => a.id === save.player.areaId);
 	valid(area);
 	const inArea = (p: { x: number; y: number }, a = area!) =>
@@ -495,7 +635,62 @@ export function parseGameSave(raw: string, project: GameProject): GameSave {
 				].some((e) => e.id === targetId),
 		);
 	}
-	return save;
+	if (save.story) {
+		const graphs = new Map(
+			project.storyGraphs?.map((graph) => [graph.id, graph]),
+		);
+		const cursors = new Set<string>();
+		const effects = new Set<string>();
+		for (const cursor of save.story.cursors) {
+			const graph = graphs.get(cursor.graphId);
+			const key = JSON.stringify([cursor.graphId, cursor.entryId]);
+			const node = graph?.nodes.find(
+				(candidate) => candidate.id === cursor.nodeId,
+			);
+			valid(graph && !cursors.has(key));
+			valid(
+				graph?.nodes.some(
+					(candidate) =>
+						candidate.id === cursor.entryId &&
+						!storyNodeCatalogue[candidate.type].input,
+				) ||
+					(cursor.status === "blocked" && cursor.entryId === ""),
+			);
+			valid(
+				cursor.nodeId === undefined
+					? ["completed", "blocked"].includes(cursor.status)
+					: node,
+			);
+			valid(
+				cursor.status !== "waiting" ||
+					(node &&
+						node.type !== "cinematic" &&
+						storyNodeCatalogue[node.type].suspends),
+			);
+			valid(
+				cursor.remainingMs === undefined ||
+					(node?.type === "delay" &&
+						cursor.status === "waiting" &&
+						cursor.remainingMs >= 0 &&
+						cursor.remainingMs <= node.data.seconds * 1000),
+			);
+			cursors.add(key);
+		}
+		for (const effect of save.story.effects) {
+			const key = JSON.stringify([effect.graphId, effect.nodeId]);
+			valid(
+				!effects.has(key) &&
+					graphs
+						.get(effect.graphId)
+						?.nodes.some(
+							(node) =>
+								node.id === effect.nodeId && storyNodeCatalogue[node.type].once,
+						),
+			);
+			effects.add(key);
+		}
+	}
+	return { ...save, projectId };
 }
 
 export function restoreGameSave(
@@ -532,6 +727,7 @@ export function restoreGameSave(
 	s.runtimeShopStocks = save.shops;
 	s.progressionIndex = save.progression.index;
 	s.waitingForTrigger = save.progression.waiting;
+	initializeRuntimeStory(s, false, save.story);
 	for (const area of s.project.areas) {
 		area.npcs = area.npcs.filter((n) => !s.defeatedNpcIds.has(n.id));
 		area.objects = area.objects.filter((o) => !s.collectedPickupIds.has(o.id));
@@ -572,15 +768,30 @@ export function loadGameSave(
 	project: GameProject,
 	storage: GameSaveStorage,
 ): GameSave | null {
-	const raw = storage.getItem(GAME_SAVE_PREFIX + gameSaveProjectId(project));
-	return raw === null ? null : parseGameSave(raw, project);
+	const key = GAME_SAVE_PREFIX + gameSaveProjectId(project);
+	const raw = storage.getItem(key);
+	if (raw !== null) return parseGameSave(raw, project);
+	const legacyKey = GAME_SAVE_PREFIX + projectFingerprint(project, true);
+	if (legacyKey === key) return null;
+	const legacyRaw = storage.getItem(legacyKey);
+	if (legacyRaw === null) return null;
+	const save = parseGameSave(legacyRaw, project);
+	try {
+		if (storage.getItem(key) === null)
+			storage.setItem(key, JSON.stringify(save));
+	} catch {
+		// A full or read-only store can still continue from the original slot.
+	}
+	return save;
 }
 export function storeGameSave(
 	project: GameProject,
 	save: GameSave,
 	storage: GameSaveStorage,
 ): void {
-	const raw = JSON.stringify(save);
-	parseGameSave(raw, project);
-	storage.setItem(GAME_SAVE_PREFIX + gameSaveProjectId(project), raw);
+	const validated = parseGameSave(JSON.stringify(save), project);
+	storage.setItem(
+		GAME_SAVE_PREFIX + validated.projectId,
+		JSON.stringify(validated),
+	);
 }

@@ -1,5 +1,6 @@
 import type { GameArea, NPCInstance } from "../types/game";
-import { damagePlayer } from "./combat";
+import { tickEnemyAttack } from "./enemyAttack";
+import { applyRuntimeEnemyDamage } from "./enemyDamage";
 import {
 	isEnemyTouchingPlayer,
 	isNpcTileWalkable,
@@ -14,6 +15,12 @@ import type {
 	RuntimeGridPosition,
 	RuntimeSessionState,
 } from "./runtimeSession";
+
+import {
+	isInteractionSegmentBlocked,
+	PLAYER_HALF_WIDTH,
+	type TraversalWorld,
+} from "./traversal";
 
 export type RuntimeNpcTickEvent =
 	| {
@@ -38,7 +45,30 @@ export type RuntimeNpcTickEvent =
 	| { type: "enemyDetectedPlayer"; npcId: string }
 	| { type: "enemyLostPlayer"; npcId: string }
 	| { type: "enemyTouchedPlayer"; npcId: string }
-	| { type: "playerDamaged"; npcId: string; damage: number; health: number }
+	| {
+			type: "enemyAttackWindup";
+			npcId: string;
+			clip?: string;
+			durationMs: number;
+			direction: RuntimeGridPosition;
+			weapon?: "sword" | "bow";
+	  }
+	| { type: "guardContact"; parry: boolean; npcId: string }
+	| { type: "enemyStaggered"; npcId: string }
+	| {
+			type: "enemyAttackStrike";
+			impactMs?: number;
+			npcId: string;
+			clip?: string;
+			weapon?: "sword" | "bow";
+	  }
+	| {
+			type: "playerDamaged";
+			npcId: string;
+			damage: number;
+			health: number;
+			patterned?: boolean;
+	  }
 	| { type: "gameOver" }
 	| { type: "combatChanged" }
 	| { type: "stateChanged" }
@@ -49,6 +79,7 @@ export type RuntimeNpcTickEventEmitter = (event: RuntimeNpcTickEvent) => void;
 
 export type RuntimeNpcTickOptions = {
 	random?: () => number;
+	world?: TraversalWorld;
 };
 
 function clamp(value: number, min: number, max: number): number {
@@ -85,31 +116,14 @@ function applyEnemyContact(
 	}
 
 	emit({ type: "enemyTouchedPlayer", npcId: npc.id });
-	const damage = npc.enemyBehaviour?.contactDamage ?? 0;
-	if (damage > 0) {
-		const result = damagePlayer(session.runtimePlayerHealth, damage);
-		session.runtimePlayerHealth = result.health;
-		session.bowDraw = undefined;
-		emit({
-			type: "playerDamaged",
-			npcId: npc.id,
-			damage,
-			health: session.runtimePlayerHealth,
-		});
-		emit({
-			type: "status",
-			message: `Enemy touched player. Health ${session.runtimePlayerHealth}/${session.playerCombat.maxHealth}.`,
-		});
-		if (result.defeated) {
-			emit({ type: "gameOver" });
-		}
-	} else {
-		emit({ type: "status", message: "Enemy touched player." });
-	}
-
 	session.enemyContactCooldowns.set(npc.id, time + 1200);
-	emit({ type: "stateChanged" });
-	emit({ type: "combatChanged" });
+	applyRuntimeEnemyDamage(
+		session,
+		npc.id,
+		npc.enemyBehaviour?.contactDamage ?? 0,
+		"Enemy touched player.",
+		emit,
+	);
 }
 
 function shouldEmitBlocked(
@@ -132,7 +146,10 @@ export function tickRuntimeNpcs(
 	options: RuntimeNpcTickOptions = {},
 ): void {
 	area.npcs.forEach((npc) => {
-		if (session.defeatedNpcIds.has(npc.id)) {
+		if (
+			session.runtimePlayerHealth <= 0 ||
+			session.defeatedNpcIds.has(npc.id)
+		) {
 			return;
 		}
 
@@ -140,23 +157,69 @@ export function tickRuntimeNpcs(
 			movement: { patrolIndex: 0 },
 			nextMoveAt: time + 450,
 		};
-		if (time < runtime.nextMoveAt) {
+		const moveDue = time >= runtime.nextMoveAt;
+		const attackPending = session.enemyAttacks.get(npc.id)?.pending;
+		if (
+			!moveDue &&
+			!attackPending &&
+			!session.enemyAttacks.get(npc.id)?.counterQueued
+		) {
 			session.npcMovementStates.set(npc.id, runtime);
 			return;
 		}
-
+		const resolved = getResolvedNpc(session, npc);
+		const profile = resolved.enemyBehaviour;
+		const world =
+			(profile?.weapon || profile?.body || profile?.keepDistanceTiles) &&
+			(session.traversal?.world ?? options.world);
+		const player = session.traversal?.position ?? session.playerPosition;
 		const canMove = (x: number, y: number) =>
+			(!profile?.body ||
+				Math.hypot(x - player.x, y - player.y) >=
+					profile.body.radius + PLAYER_HALF_WIDTH) &&
 			!(session.playerPosition.x === x && session.playerPosition.y === y) &&
-			isNpcTileWalkable(area, npc.id, x, y);
+			isNpcTileWalkable(area, npc.id, x, y) &&
+			(!world ||
+				!isInteractionSegmentBlocked(
+					world,
+					{ ...npc, height: world.sampler.sampleSurfaceY(npc, world.mode) },
+					{ x, y },
+					npc.id,
+				));
+		if (
+			tickEnemyAttack(
+				session,
+				area,
+				resolved,
+				time,
+				moveDue,
+				emit,
+				canMove,
+				world || undefined,
+			)
+		)
+			return;
+		if (!moveDue) return;
 		const origin = session.enemyOrigins.get(npc.id) ?? { x: npc.x, y: npc.y };
 		session.enemyOrigins.set(npc.id, origin);
-		const resolved = getResolvedNpc(session, npc);
 		const canUseEnemyMovement =
 			resolved.attributes.alignment === "hostile" &&
 			resolved.enemyBehaviour?.enabled === true;
+		const attackState = session.enemyAttacks.get(npc.id);
+		const disengage = attackState?.disengage && profile;
+		if (attackState) attackState.disengage = false;
+		const mover = disengage
+			? {
+					...resolved,
+					enemyBehaviour: {
+						...profile,
+						keepDistanceTiles: (profile.keepDistanceTiles ?? 0) + 1.6,
+					},
+				}
+			: resolved;
 		const update = canUseEnemyMovement
 			? updateEnemyNPC(
-					resolved,
+					mover,
 					session.playerPosition,
 					origin,
 					runtime.movement,
@@ -218,7 +281,10 @@ export function tickRuntimeNpcs(
 			emit({ type: "npcBlocked", npcId: npc.id, x: npc.x, y: npc.y });
 		}
 
-		if (isEnemyTouchingPlayer(resolved, session.playerPosition)) {
+		if (
+			!resolved.enemyBehaviour?.attacks?.length &&
+			isEnemyTouchingPlayer(resolved, session.playerPosition)
+		) {
 			applyEnemyContact(session, resolved, time, emit);
 		}
 	});

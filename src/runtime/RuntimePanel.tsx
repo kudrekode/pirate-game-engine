@@ -1,12 +1,13 @@
-import Phaser from "phaser";
-import { useCallback, useEffect, useRef, useState } from "react";
-import type { GameProject } from "../types/game";
-import { AdventureScene } from "./AdventureScene";
+import type Phaser from "phaser";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import type { GameArea, GameProject } from "../types/game";
+import type { AdventureScene } from "./AdventureScene";
 import { getPlayerCombatStats, type RuntimeCombatHudState } from "./combat";
 import type { RuntimeDebugEvent } from "./debugLog";
 import {
 	createGameSave,
 	type GameSave,
+	type GameSaveStorage,
 	loadGameSave,
 	storeGameSave,
 } from "./gameSave";
@@ -17,9 +18,14 @@ import {
 } from "./QuestPresentation";
 import type { QuestView } from "./questEngine";
 import { getCurrencyHudEntries } from "./runtimeHud";
-import type { RuntimeSessionState } from "./runtimeSession";
+import {
+	createRuntimeSession,
+	type RuntimeSessionState,
+} from "./runtimeSession";
 import type { RuntimeShopPanelState } from "./shopRuntime";
+import type { StoryDebugSnapshot } from "./storyRuntime";
 import { ThreeRuntimePanel } from "./three/ThreeRuntimePanel";
+import { CinematicRendererOwner } from "./three/threeRendererOwner";
 import {
 	InventoryNotifications,
 	useInventoryPresentation,
@@ -29,15 +35,21 @@ const RUNTIME_SCREEN_WIDTH = 640;
 const RUNTIME_SCREEN_HEIGHT = 480;
 
 type RuntimePanelProps = {
+	exitLabel?: string;
+	saveStorage?: GameSaveStorage;
 	initialMode?: "2d" | "3d";
 	project: GameProject;
 	onClose: () => void;
+	onStoryDebug?: (snapshot: StoryDebugSnapshot) => void;
 };
 
 export function RuntimePanel(props: RuntimePanelProps) {
 	const [entry, setEntry] = useState(() => {
 		try {
-			const save = loadGameSave(props.project, localStorage);
+			const save = loadGameSave(
+				props.project,
+				props.saveStorage ?? localStorage,
+			);
 			return { save, choosing: !!save, error: "" };
 		} catch (error) {
 			return {
@@ -55,7 +67,7 @@ export function RuntimePanel(props: RuntimePanelProps) {
 				<div className="runtime-toolbar">
 					<strong>{props.project.metadata.name}</strong>
 					<button type="button" onClick={props.onClose}>
-						Back to Edit
+						{props.exitLabel ?? "Back to Edit"}
 					</button>
 				</div>
 				<div className="runtime-entry">
@@ -65,7 +77,7 @@ export function RuntimePanel(props: RuntimePanelProps) {
 						<button
 							type="button"
 							onClick={() => {
-								setContinued(entry.save!);
+								setContinued(entry.save ?? undefined);
 								setEntry({ ...entry, choosing: false });
 							}}
 						>
@@ -97,9 +109,25 @@ export function RuntimePanel(props: RuntimePanelProps) {
 	);
 }
 
+function encounterStart(project: GameProject, area: GameArea | undefined) {
+	if (!area?.encounter) return undefined;
+	const spawn = area.eventBlocks.find((b) => b.kind === "spawn");
+	const session = createRuntimeSession(project);
+	session.currentAreaId = area.id;
+	session.playerPosition = {
+		x: spawn?.x ?? Math.floor(area.width / 2),
+		y: spawn?.y ?? Math.floor(area.height / 2),
+	};
+	session.equippedWeaponId = area.encounter.weaponItemId;
+	return createGameSave(project, session);
+}
+
 function RuntimePlayPanel({
 	project,
+	exitLabel = "Back to Edit",
 	onClose,
+	onStoryDebug,
+	saveStorage,
 	initialMode = "2d",
 	initialSave,
 	protectPreviousSave,
@@ -107,9 +135,21 @@ function RuntimePlayPanel({
 	initialSave?: GameSave;
 	protectPreviousSave: boolean;
 }) {
-	const [resumeSave, setResumeSave] = useState(initialSave);
+	const encounters = project.areas.filter((area) => area.encounter);
+	const [trialId, setTrialId] = useState<string | undefined>(
+		initialSave?.player.areaId ?? encounters[0]?.id,
+	);
+	const trial = encounters.find((area) => area.id === trialId);
+	const PlayRenderer = trial ? CinematicRendererOwner : Fragment;
+	const [resumeSave, setResumeSave] = useState(
+		() => initialSave ?? encounterStart(project, trial),
+	);
+	const hasSave = useRef(!!initialSave || protectPreviousSave);
 	const [protectSave, setProtectSave] = useState(protectPreviousSave);
 	const [saveMessage, setSaveMessage] = useState("");
+	const [phaserState, setPhaserState] = useState<"loading" | "ready" | "error">(
+		"loading",
+	);
 	const [replacePending, setReplacePending] = useState(false);
 	const saveSessionRef = useRef<(() => RuntimeSessionState) | null>(null);
 	function saveGame(replace = false) {
@@ -120,7 +160,12 @@ function RuntimePlayPanel({
 				setReplacePending(true);
 				return;
 			}
-			storeGameSave(project, createGameSave(project, session), localStorage);
+			storeGameSave(
+				project,
+				createGameSave(project, session),
+				saveStorage ?? localStorage,
+			);
+			hasSave.current = true;
 			setProtectSave(false);
 			setReplacePending(false);
 			setSaveMessage("Game saved.");
@@ -130,15 +175,19 @@ function RuntimePlayPanel({
 			);
 		}
 	}
-	function restartGame() {
-		setResumeSave(undefined);
-		setProtectSave(true);
+	function restartGame(next = trial) {
+		setTrialId(next?.id);
+		setResumeSave(encounterStart(project, next));
+		setReplacePending(false);
+		setProtectSave(next ? hasSave.current : true);
 		setSaveMessage("");
 		setRuntimeKey((key) => key + 1);
 	}
 	const containerRef = useRef<HTMLDivElement>(null);
 	const sceneRef = useRef<AdventureScene | null>(null);
-	const [playMode, setPlayMode] = useState<"2d" | "3d">(initialMode);
+	const [playMode, setPlayMode] = useState<"2d" | "3d">(
+		trial ? "3d" : initialMode,
+	);
 	const {
 		inventory,
 		updateInventory: setInventory,
@@ -223,33 +272,49 @@ function RuntimePlayPanel({
 				restoringQuests = false;
 			} else setQuests(next);
 		};
-		const scene = new AdventureScene(
-			project,
-			setInventory,
-			presentQuests,
-			setShopState,
-			setCombat,
-			setDebugEvents,
-			showItemFeedback,
-			resumeSave,
-		);
-		sceneRef.current = scene;
-		saveSessionRef.current = () => scene.getSaveSession();
-		const game = new Phaser.Game({
-			type: Phaser.AUTO,
-			parent: containerRef.current,
-			width: RUNTIME_SCREEN_WIDTH,
-			height: RUNTIME_SCREEN_HEIGHT,
-			backgroundColor: "#111827",
-			scene: [scene],
-			scale: {
-				mode: Phaser.Scale.FIT,
-				autoCenter: Phaser.Scale.CENTER_BOTH,
-			},
-		});
-
+		const host = containerRef.current;
+		let active = true;
+		let game: Phaser.Game | undefined;
+		setPhaserState("loading");
+		Promise.all([import("phaser"), import("./AdventureScene")])
+			.then(([{ default: Phaser }, { AdventureScene }]) => {
+				if (!active) return;
+				const scene = new AdventureScene(
+					project,
+					setInventory,
+					presentQuests,
+					setShopState,
+					setCombat,
+					setDebugEvents,
+					showItemFeedback,
+					resumeSave,
+					onStoryDebug,
+				);
+				sceneRef.current = scene;
+				saveSessionRef.current = () => scene.getSaveSession();
+				game = new Phaser.Game({
+					type: Phaser.AUTO,
+					parent: host,
+					width: RUNTIME_SCREEN_WIDTH,
+					height: RUNTIME_SCREEN_HEIGHT,
+					backgroundColor: "#111827",
+					scene: [scene],
+					scale: {
+						mode: Phaser.Scale.FIT,
+						autoCenter: Phaser.Scale.CENTER_BOTH,
+					},
+				});
+				setPhaserState("ready");
+			})
+			.catch(() => {
+				if (!active) return;
+				sceneRef.current = null;
+				saveSessionRef.current = null;
+				setPhaserState("error");
+			});
 		return () => {
-			game.destroy(true);
+			active = false;
+			game?.destroy(true);
 			sceneRef.current = null;
 			saveSessionRef.current = null;
 		};
@@ -265,6 +330,7 @@ function RuntimePlayPanel({
 		setInventory,
 		setQuests,
 		showItemFeedback,
+		onStoryDebug,
 	]);
 
 	const currencyHudEntries = getCurrencyHudEntries(project, inventory);
@@ -331,11 +397,36 @@ function RuntimePlayPanel({
 							Play 3D Experimental
 						</button>
 					</div>
+					{encounters.length > 0 && playMode === "2d" && (
+						<>
+							<label>
+								Encounter{" "}
+								<select
+									aria-label="Encounter"
+									value={trialId}
+									onChange={(event) =>
+										restartGame(
+											encounters.find((area) => area.id === event.target.value),
+										)
+									}
+								>
+									{encounters.map((area) => (
+										<option key={area.id} value={area.id}>
+											{area.name}
+										</option>
+									))}
+								</select>
+							</label>
+							<button type="button" onClick={() => restartGame()}>
+								Reset encounter
+							</button>
+						</>
+					)}
 					<button type="button" onClick={() => saveGame()}>
 						Save Game
 					</button>
 					<button onClick={onClose} type="button">
-						Back to Edit
+						{exitLabel}
 					</button>
 				</div>
 				<div className="runtime-save-status" role="status">
@@ -359,15 +450,33 @@ function RuntimePlayPanel({
 			</div>
 			<div className="runtime-stage">
 				{playMode === "3d" ? (
-					<ThreeRuntimePanel
-						key={runtimeKey}
-						onRestart={restartGame}
-						initialSave={resumeSave}
-						saveSessionRef={saveSessionRef}
-						project={project}
-					/>
+					<PlayRenderer>
+						<ThreeRuntimePanel
+							onSelectEncounter={restartGame}
+							key={runtimeKey}
+							onRestart={restartGame}
+							initialSave={resumeSave}
+							saveSessionRef={saveSessionRef}
+							onStoryDebug={onStoryDebug}
+							project={project}
+						/>
+					</PlayRenderer>
 				) : (
 					<>
+						{phaserState === "loading" && (
+							<p role="status">Loading 2D runtime…</p>
+						)}
+						{phaserState === "error" && (
+							<p role="alert">
+								The 2D runtime could not start.{" "}
+								<button
+									type="button"
+									onClick={() => setRuntimeKey((key) => key + 1)}
+								>
+									Retry 2D runtime
+								</button>
+							</p>
+						)}
 						<div className="phaser-host" ref={containerRef} />
 						<div className="inventory-hud">
 							<button type="button" onClick={toggleInventory}>
@@ -399,7 +508,7 @@ function RuntimePlayPanel({
 						{combat.gameOver ? (
 							<button
 								className="runtime-restart-button"
-								onClick={restartGame}
+								onClick={() => restartGame()}
 								type="button"
 							>
 								Restart

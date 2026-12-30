@@ -6,17 +6,17 @@ import {
 	defaultMapEntityTransform,
 	migrateMapEntityTransform,
 } from "../../data/mapEntityTransform";
+import { migrateMapSceneAppearance } from "../../data/mapSceneAppearance";
 import { structurePresets } from "../../data/mapVisuals";
-import {
-	getThreeVisualAssetDefinition,
-	listThreeVisualAssets,
-} from "../../runtime/three/threeVisualAssetRegistry";
+import { editorUuid } from "../../lib/editorUuid";
+import { listThreeVisualAssets } from "../../runtime/three/threeVisualAssetRegistry";
 import { useProjectStore } from "../../store/useProjectStore";
 import type {
 	EditorSelection,
 	GameArea,
 	GameProject,
 	MapEntityTransform,
+	MapSceneAppearance,
 	ThreeVisualConfig,
 } from "../../types/game";
 import { isMovablePreviewSelection } from "./previewMove";
@@ -32,19 +32,24 @@ export type SceneAsset = {
 };
 
 export function sceneAssets(project: GameProject): SceneAsset[] {
+	const definitions = listThreeVisualAssets(
+		project.characterAssets,
+		project.assetCreator?.variants,
+	);
+	const byId = new Map(
+		definitions.map((definition) => [definition.id, definition]),
+	);
 	const assets: SceneAsset[] = [
 		...project.objects.map(
 			(entry): SceneAsset => ({
 				id: entry.id,
 				name: entry.name,
 				category:
-					getThreeVisualAssetDefinition(entry.threeVisual?.assetId)
-						?.browserCategory ??
+					byId.get(entry.threeVisual?.assetId ?? "")?.browserCategory ??
 					(/tree|palm|rock/i.test(entry.name) ? "Nature" : "Props"),
 				tags: [
 					entry.category,
-					...(getThreeVisualAssetDefinition(entry.threeVisual?.assetId)?.tags ??
-						[]),
+					...(byId.get(entry.threeVisual?.assetId ?? "")?.tags ?? []),
 				],
 				kind: "object",
 				visual: entry.threeVisual,
@@ -73,7 +78,7 @@ export function sceneAssets(project: GameProject): SceneAsset[] {
 			),
 	];
 	const used = new Set(assets.map((asset) => asset.visual?.assetId));
-	for (const asset of listThreeVisualAssets(project.characterAssets)) {
+	for (const asset of definitions) {
 		if (asset.animationOnly || asset.hiddenFromBrowser || used.has(asset.id))
 			continue;
 		const imported = project.characterAssets?.find(
@@ -118,6 +123,26 @@ export function getSceneEntity(
 	return entities.find((entry) => entry.id === selection.id);
 }
 
+export function getSceneAppearance(
+	project: GameProject,
+	selection: EditorSelection,
+): MapSceneAppearance {
+	return getSceneEntity(project, selection)?.scene ?? {};
+}
+
+export function updateSceneAppearance(
+	selection: EditorSelection,
+	patch: Partial<MapSceneAppearance>,
+) {
+	useProjectStore.getState().updateProject((draft) => {
+		const entity = getSceneEntity(draft, selection);
+		if (!entity) return;
+		const appearance = migrateMapSceneAppearance({ ...entity.scene, ...patch });
+		if (appearance) entity.scene = appearance;
+		else delete entity.scene;
+	});
+}
+
 export function sceneEntries(project: GameProject, area: GameArea) {
 	return [
 		...area.objects.map((entry) => ({
@@ -129,7 +154,6 @@ export function sceneEntries(project: GameProject, area: GameArea) {
 					(definition) => definition.id === entry.objectDefinitionId,
 				)?.name ||
 				"Object",
-			icon: "◇",
 		})),
 		...area.npcs.map((entry) => ({
 			id: entry.id,
@@ -140,13 +164,11 @@ export function sceneEntries(project: GameProject, area: GameArea) {
 					(definition) => definition.id === entry.npcDefinitionId,
 				)?.name ||
 				"Character",
-			icon: "♟",
 		})),
 		...area.structures.map((entry) => ({
 			id: entry.id,
 			type: "structure" as const,
 			name: entry.name,
-			icon: "⌂",
 		})),
 		...area.pickups.map((entry) => ({
 			id: entry.id,
@@ -154,13 +176,11 @@ export function sceneEntries(project: GameProject, area: GameArea) {
 			name:
 				project.items.find((item) => item.id === entry.itemId)?.name ||
 				"Pickup",
-			icon: "✦",
 		})),
 		...area.eventBlocks.map((entry) => ({
 			id: entry.id,
 			type: "eventBlock" as const,
 			name: entry.name,
-			icon: entry.kind === "spawn" ? "⚑" : "◎",
 		})),
 	];
 }
@@ -173,7 +193,7 @@ export function writeSceneTransform(
 ) {
 	const entity = getSceneEntity(project, selection);
 	const area = project.areas.find((entry) => entry.id === selection?.areaId);
-	if (!entity || !area) return;
+	if (!entity || !area || entity.scene?.locked) return;
 	const transform =
 		migrateMapEntityTransform(value) ?? defaultMapEntityTransform();
 	const x = Math.min(
@@ -285,7 +305,8 @@ export function placeSceneAsset(
 export function deleteSceneSelection(selection: EditorSelection) {
 	if (!isMovablePreviewSelection(selection)) return;
 	const store = useProjectStore.getState();
-	if (!getSceneEntity(store.project, selection)) return;
+	const entity = getSceneEntity(store.project, selection);
+	if (!entity || entity.scene?.locked) return;
 	const remove = {
 		object: store.deleteObject,
 		npc: store.deleteNpc,
@@ -301,8 +322,8 @@ export function duplicateSceneSelection(selection: EditorSelection) {
 	if (!isMovablePreviewSelection(selection)) return;
 	const store = useProjectStore.getState();
 	const source = getSceneEntity(store.project, selection);
-	if (!source) return;
-	const id = `${selection.type}_${crypto.randomUUID()}`;
+	if (!source || source.scene?.locked) return;
+	const id = `${selection.type}_${editorUuid()}`;
 	store.updateProject((project) => {
 		const area = project.areas.find((entry) => entry.id === selection.areaId);
 		if (!area) return;

@@ -1,11 +1,13 @@
 import {
 	type MutableRefObject,
 	useCallback,
+	useContext,
 	useEffect,
 	useRef,
 	useState,
 } from "react";
 import * as THREE from "three";
+import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { BOW } from "../../data/bow";
 import { SWORD } from "../../data/sword";
 import {
@@ -25,6 +27,10 @@ import {
 	terrainTilesToSmoothMeshes,
 } from "../../editor/sections/terrainBlocks";
 import type {
+	CinematicActorCue,
+	CinematicCamera,
+	CinematicSequence,
+	CinematicSubtitleCue,
 	Cutscene,
 	DialogueNode,
 	GameArea,
@@ -35,12 +41,18 @@ import type {
 	ThreeRuntimeCameraConfig,
 } from "../../types/game";
 import {
+	getCinematicDuration,
+	sampleCinematicCues,
+} from "../cinematicTimeline";
+import { isNpcAttackable } from "../combat";
+import {
 	advanceDialogue,
 	createRuntimeDialogueState,
 	enterDialogueNode,
 	getAvailableDialogueChoices,
 	getDialogueNode,
 } from "../dialogueEngine";
+import { EncounterHud } from "../EncounterHud";
 import {
 	assertGameSaveSafe,
 	type GameSave,
@@ -63,6 +75,7 @@ import {
 	prepareInteractionMessage,
 } from "../interactionMessages";
 import { interactionPrompt } from "../interactionPrompt";
+import { resolveNPCInstance } from "../npcResolver";
 import {
 	advancePlayerLocomotion,
 	isPlayerAirborne,
@@ -76,6 +89,7 @@ import {
 } from "../playerMovementTransaction";
 import {
 	advanceRuntimeProjectiles,
+	areaHasArchery,
 	type BowAim,
 	beginRuntimeBowDraw,
 	cancelRuntimeBowDraw,
@@ -94,9 +108,12 @@ import {
 } from "../questInteractions";
 import { fireTrigger } from "../ruleEngine";
 import {
+	advanceRuntimeMelee,
 	attemptRuntimeCombatAttack,
 	type RuntimeCombatEvent,
+	resumeCombatAfterPause,
 } from "../runtimeCombat";
+import { getCurrencyHudEntries } from "../runtimeHud";
 import {
 	canAcceptRuntimeInput,
 	isRuntimeGameplayBlocked,
@@ -108,6 +125,7 @@ import {
 	collectRuntimeObjectPickup,
 	collectRuntimePickup,
 	dismountRuntimeVehicle,
+	getRuntimeVehicleDismountTarget,
 	openRuntimeShop,
 	type RuntimeObjectInteractionEvent,
 	runRuntimeObjectBehaviour,
@@ -129,6 +147,12 @@ import {
 	type RuntimeSessionState,
 } from "../runtimeSession";
 import {
+	initializeRuntimeStory,
+	queueStoryEvent,
+	type StoryDebugSnapshot,
+	tickRuntimeStory,
+} from "../storyRuntime";
+import {
 	createRuntimeTraversal,
 	createTraversalWorld,
 	isTraversalMoving,
@@ -139,7 +163,15 @@ import {
 	InventoryNotifications,
 	useInventoryPresentation,
 } from "../useInventoryPresentation";
-import { equipRuntimeWeapon, getEquippedWeapon } from "../weaponRuntime";
+import {
+	advanceHeldGuard,
+	equippedMeleeProfile,
+	equipRuntimeWeapon,
+	getEquippedWeapon,
+	raiseGuard,
+	releaseGuard,
+} from "../weaponRuntime";
+import { playBladeContact } from "./bladeAudio";
 import {
 	advanceThirdPersonMouseLook,
 	clampOrbitCameraState,
@@ -155,6 +187,7 @@ import {
 	panOrbitCamera,
 	resolveRuntimeCameraMovement,
 	rotateOrbitCamera,
+	type ThirdPersonMouseLookOptions,
 	type ThirdPersonMouseLookState,
 	updateThirdPersonMouseLookTarget,
 	zoomOrbitCamera,
@@ -164,6 +197,13 @@ import {
 	applyCameraClearance,
 	getCameraClearFraction,
 } from "./cameraObstruction";
+import { createCinematicAudioController } from "./cinematicAudio";
+import {
+	cinematicBlend,
+	DEFAULT_CINEMATIC_FOV,
+	sampleCinematicShot,
+} from "./cinematicCamera";
+import { loadDistantFoliageMeshes } from "./foliageLod";
 import {
 	createGroundPresentation,
 	createWorldEdgePresentation,
@@ -172,6 +212,14 @@ import {
 	disposePlaceholderObject,
 	type ThreeResourceDisposeTracker,
 } from "./placeholderMeshes";
+import { prepareSceneShaders } from "./prepareSceneShaders";
+import { watchSceneAssetLoads } from "./sceneAssetLoads";
+import {
+	batchStaticScenery,
+	isStaticSceneryAsset,
+	type SceneryMarker,
+} from "./sceneryBatches";
+import { cacheSceneryShadows, staticShadowAssetIds } from "./staticScenery";
 import { ThreePerformanceOverlay } from "./ThreePerformanceOverlay";
 import { createSmoothTerrainBufferGeometry } from "./terrainMeshGeometry";
 import { createThreeArrowPresentation } from "./threeArrowPresentation";
@@ -188,18 +236,28 @@ import {
 	createThreePropAnimationController,
 	interactionFacingYaw,
 } from "./threePropAnimation";
+import {
+	CinematicRendererContext,
+	useOwnedThreeRenderer,
+} from "./threeRendererOwner";
 import { getThreeRuntimeAction } from "./threeRuntimeInput";
-import { createThreeVisualMarkerGroup } from "./threeVisualRenderer";
+import { forgetFailedThreeVisualAsset } from "./threeVisualAssetLoader";
+import {
+	createThreeVisualMarkerGroup,
+	disposeCloneSkeletons,
+} from "./threeVisualRenderer";
 import {
 	type ResolvedThreeVisual,
 	resolveThreeCharacterFacingYaw,
 	resolveThreeCharacterVisual,
+	threeVisualRotationOffsetToRadians,
 } from "./threeVisuals";
 import {
 	createThreeWeaponAttachment,
 	resolveCharacterHand,
 } from "./threeWeaponAttachment";
 import { createTraversalDebugGroup } from "./traversalDebug";
+import { createVehicleSeat, seatRiderHeading } from "./vehiclePresentation";
 import {
 	advanceCameraFollowRig,
 	advancePlayerYaw,
@@ -237,7 +295,62 @@ type PendingCutscene = {
 	cutscene: Cutscene;
 	continueLabel: string;
 	onContinue: () => void;
+	storyPlaybackId?: string;
 };
+
+type CinematicPlayback = {
+	request: PendingCutscene;
+	sequence: CinematicSequence;
+	requestedAt: number;
+	durationMs: number;
+	startMs?: number;
+	entry: CameraFollowRig;
+	last: CameraFollowRig;
+	returnMs?: number;
+};
+
+const CINEMATIC_BLEND_MS = 650;
+const CINEMATIC_ASSET_WAIT_MS = 5000;
+const AREA_MODEL_GRACE_MS = 1000;
+const MOUSE_LOOK_STORAGE_KEY = "adventure-builder-mouse-look";
+type MouseLookPreferences = Required<
+	Pick<ThirdPersonMouseLookOptions, "sensitivity" | "invertX" | "invertY">
+>;
+
+function readMouseLookOptions(): MouseLookPreferences {
+	try {
+		const saved = JSON.parse(
+			localStorage.getItem(MOUSE_LOOK_STORAGE_KEY) ?? "null",
+		);
+		if (saved)
+			return {
+				sensitivity:
+					typeof saved.sensitivity === "number" &&
+					Number.isFinite(saved.sensitivity)
+						? Math.min(2.5, Math.max(0.25, saved.sensitivity))
+						: 1,
+				invertX: saved.invertX === true,
+				invertY: saved.invertY === true,
+			};
+	} catch {
+		// Invalid or unavailable storage uses the default settings.
+	}
+	return { sensitivity: 1, invertX: false, invertY: false };
+}
+
+function findInteractionTarget(session: RuntimeSessionState, area: GameArea) {
+	return findNearestInteractableTarget({
+		area,
+		collectedPickupIds: session.collectedPickupIds,
+		defeatedNpcIds: session.defeatedNpcIds,
+		firedInteractionIds: session.firedInteractionIds,
+		playerPosition: session.traversal?.position ?? session.playerPosition,
+		playerFacing: session.playerFacing,
+		project: session.project,
+		runtimeState: session.runtimeState,
+		traversal: session.traversal,
+	});
+}
 type ThreeRuntimeBuildInputs = {
 	areaId: string;
 	renderVersion: number;
@@ -282,8 +395,26 @@ function resolveThreeRuntimeBuildReason(
 type ThreeRuntimePanelProps = {
 	project: GameProject;
 	onRestart: () => void;
+	onSelectEncounter?: (area: GameArea) => void;
 	initialSave?: GameSave;
+	cinematicPreview?: MutableRefObject<CinematicPreviewTransport>;
 	saveSessionRef?: MutableRefObject<(() => RuntimeSessionState) | null>;
+	onStoryDebug?: (snapshot: StoryDebugSnapshot) => void;
+};
+
+export type CinematicPreviewTransport = {
+	sequence: CinematicSequence;
+	timeMs: number;
+	playing: boolean;
+	orbit: boolean;
+	seekRevision: number;
+	currentView?: CinematicCamera;
+	currentFov?: number;
+	getSubjectGeometry?: (
+		id: string,
+	) => { head?: CinematicCamera["lookAt"]; height?: number } | undefined;
+	onReady: () => void;
+	onAudioIssue: (issue: string | undefined) => void;
 };
 
 type RuntimeCameraMode = "follow" | "inspect";
@@ -510,10 +641,46 @@ function createRuntimePlayerMarker(
 export function ThreeRuntimePanel({
 	project,
 	onRestart,
+	onSelectEncounter,
 	initialSave,
+	cinematicPreview,
 	saveSessionRef,
+	onStoryDebug,
 }: ThreeRuntimePanelProps) {
 	const hostRef = useRef<HTMLDivElement>(null);
+	const boutWaiting = useRef(
+		!cinematicPreview &&
+			!!project.areas.find(
+				(a) => a.id === (initialSave?.player.areaId ?? project.activeAreaId),
+			)?.encounter,
+	);
+	const boutPausedAt = useRef<number | undefined>(undefined);
+	const boutFinished = useRef(false);
+	const bladeAudio = useRef<AudioContext | undefined>(undefined);
+	const [contact, setContact] = useState<{
+		label: string;
+		kind: "steel" | "hit" | "parry";
+		at: number;
+	}>();
+	useEffect(
+		() => () => {
+			void bladeAudio.current?.close().catch(() => {});
+		},
+		[],
+	);
+	function contactFeedback(label: string, kind: "steel" | "hit" | "parry") {
+		const session = sessionRef.current;
+		if (!session || !getArea(session)?.encounter) return;
+		setContact({ label, kind, at: performance.now() });
+		if (bladeAudio.current) playBladeContact(bladeAudio.current, kind);
+	}
+	const localRenderer = useOwnedThreeRenderer();
+	const workspaceRenderer = useContext(CinematicRendererContext);
+	const rendererRef = workspaceRenderer ?? localRenderer;
+	const failedModels = useRef<string[]>([]);
+	const [modelProgress, setModelProgress] = useState("");
+	const [shaderProgress, setShaderProgress] = useState("");
+	const [groundPending, setGroundPending] = useState(true);
 	const diagnosticsRef = useRef<ThreePerformanceDiagnostics | null>(null);
 	if (!diagnosticsRef.current) {
 		diagnosticsRef.current = createThreePerformanceDiagnostics({
@@ -524,6 +691,7 @@ export function ThreeRuntimePanel({
 	const sessionRef = useRef<RuntimeSessionState | null>(null);
 	const playerVisualRef = useRef<VisualEntityState | null>(null);
 	const heldMovementKeys = useRef(new Map<string, RuntimeGridPosition>());
+	const pollHeldMovement = useRef<(() => void) | undefined>(undefined);
 	const heldSprintKeys = useRef(new Set<string>());
 	// Camera orientation is independent of travel/facing; only reset/recenter changes this base.
 	const cameraFacingRef = useRef<VisualGridPosition | null>(null);
@@ -558,15 +726,28 @@ export function ThreeRuntimePanel({
 		createThirdPersonMouseLookState(),
 	);
 	const mouseLookActiveRef = useRef(false);
+	const [mouseLookOptions, setMouseLookOptions] =
+		useState(readMouseLookOptions);
+	const mouseLookOptionsRef = useRef(mouseLookOptions);
 	const pointerLockRequestedRef = useRef(false);
 	const requestMouseLookRef = useRef<(() => void) | null>(null);
 	const resumeInventoryMouseLookRef = useRef(false);
 	const pointerLockCanvasRef = useRef<HTMLCanvasElement | null>(null);
 	const pendingCutsceneRef = useRef<PendingCutscene | null>(null);
+	const cinematicPlaybackRef = useRef<CinematicPlayback | undefined>(undefined);
+	const cinematicPreviewStartedAt = useRef(0);
+	const stopCinematicMediaRef = useRef<(() => void) | null>(null);
+	const cinematicSubtitleRef = useRef<CinematicSubtitleCue | undefined>(
+		undefined,
+	);
 	const gameOverRef = useRef(false);
 	const playerDefeatedRef = useRef(false);
 	const nextRebuildReasonRef = useRef("initial runtime start");
 	const previousBuildInputsRef = useRef<ThreeRuntimeBuildInputs | null>(null);
+	const waitingForAreaModels = useRef<{
+		area: GameArea;
+		deadline: number;
+	} | null>(null);
 	const isStartingRuntimeRef = useRef(false);
 	const [renderVersion, setRenderVersion] = useState(0);
 	const [, setHudVersion] = useState(0);
@@ -592,22 +773,115 @@ export function ThreeRuntimePanel({
 	const [shopMessage, setShopMessage] = useState<string | undefined>();
 	const [pendingCutscene, setPendingCutsceneState] =
 		useState<PendingCutscene | null>(null);
+	const [cinematicSubtitle, setCinematicSubtitle] =
+		useState<CinematicSubtitleCue>();
 	const [gameOver, setGameOver] = useState(false);
 	const [dialogueNode, setDialogueNode] = useState<DialogueNode | null>(null);
 	const [primaryPrompt, setPrimaryPrompt] = useState("");
 
+	function updateMouseLookOptions(options: Partial<MouseLookPreferences>) {
+		const next = { ...mouseLookOptionsRef.current, ...options };
+		mouseLookOptionsRef.current = next;
+		setMouseLookOptions(next);
+		try {
+			localStorage.setItem(MOUSE_LOOK_STORAGE_KEY, JSON.stringify(next));
+		} catch {
+			// Settings still work for the current session when storage is unavailable.
+		}
+	}
+
 	function setPendingCutscene(value: PendingCutscene | null) {
+		stopCinematicMediaRef.current?.();
+		cinematicSubtitleRef.current = undefined;
+		setCinematicSubtitle(undefined);
+		if (value) {
+			heldMovementKeys.current.clear();
+			heldSprintKeys.current.clear();
+			setMouseLookActive(false);
+		}
 		pendingCutsceneRef.current = value;
 		setPendingCutsceneState(value);
 	}
 
-	function gameplayBlocked(session: RuntimeSessionState): boolean {
+	function finishCutscene(
+		request: PendingCutscene,
+		outcome: "finished" | "skipped" = "skipped",
+	) {
+		if (pendingCutsceneRef.current !== request) return;
+		request.onContinue();
+		const session = getSession();
+		if (session && request.cutscene.cinematic && !cinematicPreview) {
+			queueStoryEvent(session, {
+				type: "cinematic",
+				cinematicId: request.cutscene.id,
+				outcome,
+				playbackId: request.storyPlaybackId,
+			});
+			tickStory(session);
+		}
+	}
+
+	function tickStory(session: RuntimeSessionState, deltaMs = 0) {
+		if (!session.story || cinematicPreview || gameOverRef.current) return;
+		tickRuntimeStory(
+			session,
+			{
+				emitRule: handleRuleEvent,
+				emitProgression: handleProgressionEvent,
+				canPresent: () =>
+					!pendingCutsceneRef.current &&
+					!inventoryOpenRef.current &&
+					!session.activeShopId,
+				onDebug: onStoryDebug,
+			},
+			deltaMs,
+		);
+	}
+
+	function gameplayBlocked(
+		session: RuntimeSessionState,
+		includeBoutMenu = true,
+	): boolean {
 		return Boolean(
-			inventoryOpenRef.current ||
+			(includeBoutMenu && (boutWaiting.current || boutFinished.current)) ||
+				cinematicPreview ||
+				inventoryOpenRef.current ||
 				pendingCutsceneRef.current ||
 				session.dialogue ||
 				gameOverRef.current,
 		);
+	}
+
+	function openBoutMenu() {
+		const session = getSession();
+		if (!session || boutWaiting.current || boutFinished.current) return;
+		boutPausedAt.current = performance.now();
+		boutWaiting.current = true;
+		cancelRuntimeBowDraw(session);
+		releaseGuard(session);
+		heldMovementKeys.current.clear();
+		heldSprintKeys.current.clear();
+		setMouseLookActive(false);
+		setHudVersion((v) => v + 1);
+	}
+
+	function startBout() {
+		const session = getSession();
+		if (!session) return;
+		if (boutPausedAt.current !== undefined) {
+			resumeCombatAfterPause(session, performance.now() - boutPausedAt.current);
+		}
+		boutPausedAt.current = undefined;
+		boutWaiting.current = false;
+		setContact(undefined);
+		if (typeof AudioContext !== "undefined") {
+			bladeAudio.current ??= new AudioContext();
+			void bladeAudio.current.resume().catch(() => {});
+		}
+		setStatus("Fight.");
+		setHudVersion((v) => v + 1);
+		pointerLockCanvasRef.current?.focus();
+		requestMouseLookRef.current?.();
 	}
 
 	function toggleInventory() {
@@ -619,7 +893,10 @@ export function ThreeRuntimePanel({
 		)
 			return;
 		const opening = !inventoryOpenRef.current;
-		if (opening) cancelRuntimeBowDraw(current);
+		if (opening) {
+			cancelRuntimeBowDraw(current);
+			releaseGuard(current);
+		}
 		if (opening)
 			resumeInventoryMouseLookRef.current = mouseLookActiveRef.current;
 		inventoryOpenRef.current = opening;
@@ -714,8 +991,18 @@ export function ThreeRuntimePanel({
 			).some((choice) => choice.id === choiceId)
 		)
 			return;
-		if (advanceDialogue(definition, state, choiceId)) renderDialogueNode();
-		else closeDialogue();
+		const origin = state.nodeId;
+		if (advanceDialogue(definition, state, choiceId)) {
+			if (choiceId)
+				queueStoryEvent(session, {
+					type: "dialogueChoice",
+					dialogueId: definition.id,
+					nodeId: origin,
+					choiceId,
+				});
+			renderDialogueNode();
+			tickStory(session);
+		} else closeDialogue();
 	}
 	const [mountError, setMountError] = useState<string | null>(null);
 	const [missingAssets, setMissingAssets] = useState(false);
@@ -831,9 +1118,14 @@ export function ThreeRuntimePanel({
 		}
 
 		cameraFacingRef.current ??= { ...session.playerFacing };
+		const returningFromCinematic =
+			cinematicPlaybackRef.current &&
+			cinematicPlaybackRef.current.request !== pendingCutsceneRef.current;
 		return resolveRuntimeCameraMovement(
 			rawDirection,
-			visibleCameraRigRef.current ??
+			(returningFromCinematic
+				? cameraRigRef.current
+				: visibleCameraRigRef.current) ??
 				getThirdPersonFollowTarget(
 					{ x: 0, y: 0, z: 0 },
 					cameraFacingRef.current,
@@ -842,14 +1134,17 @@ export function ThreeRuntimePanel({
 				),
 			cameraModeRef.current,
 			true,
-			Boolean(session.traversal && !session.playerVehicleState.active),
+			Boolean(session.traversal),
 		);
 	}
 
 	function hasPointerBlockingOverlay(): boolean {
 		const session = getSession();
 		return Boolean(
-			inventoryOpenRef.current ||
+			cinematicPreview ||
+				boutWaiting.current ||
+				boutFinished.current ||
+				inventoryOpenRef.current ||
 				pendingCutsceneRef.current ||
 				sessionRef.current?.dialogue ||
 				gameOverRef.current ||
@@ -941,7 +1236,7 @@ export function ThreeRuntimePanel({
 				session.traversal?.position ?? session.playerPosition,
 			)
 		) {
-			resetPlayerVisual(session);
+			resetPlayerVisual(session, { preserveTraversal: true });
 		}
 	}
 
@@ -1042,7 +1337,6 @@ export function ThreeRuntimePanel({
 				completeRuntimeProgressionCutscene(session, handleProgressionEvent);
 				return;
 			}
-			setMouseLookActive(false);
 			setPendingCutscene({
 				continueLabel: "Continue",
 				cutscene,
@@ -1129,10 +1423,10 @@ export function ThreeRuntimePanel({
 				event.onDone();
 				return;
 			}
-			setMouseLookActive(false);
 			setPendingCutscene({
 				continueLabel: "Continue",
 				cutscene,
+				storyPlaybackId: event.storyPlaybackId,
 				onContinue: () => {
 					setPendingCutscene(null);
 					fireRuntimeTrigger(
@@ -1223,7 +1517,6 @@ export function ThreeRuntimePanel({
 					)
 				: event.cutscene;
 			if (cutscene) {
-				setMouseLookActive(false);
 				setPendingCutscene({
 					continueLabel: "Close",
 					cutscene,
@@ -1248,8 +1541,8 @@ export function ThreeRuntimePanel({
 			event.type === "vehicleDismounted" ||
 			event.type === "playerMoved"
 		) {
-			resetPlayerVisual(session, { resetCamera: true });
-			forceRender("player movement");
+			resetPlayerVisual(session, { preserveTraversal: true });
+			setHudVersion((version) => version + 1);
 			return;
 		}
 		if (event.type === "movementModeChanged") {
@@ -1263,7 +1556,9 @@ export function ThreeRuntimePanel({
 			return;
 		}
 		if (event.type === "objectMoved") {
-			forceRender("object interaction changed");
+			// The scene updates the active vehicle and its parking position in RAF.
+			if (event.objectId !== session.playerVehicleState.vehicleObjectInstanceId)
+				forceRender("object interaction changed");
 		}
 	}
 
@@ -1296,23 +1591,67 @@ export function ThreeRuntimePanel({
 			}
 			return;
 		}
-		if (event.type === "npcFacingChanged") {
+		if (
+			event.type === "npcFacingChanged" ||
+			event.type === "enemyAttackWindup"
+		) {
 			const session = getSession();
 			const area = session ? getArea(session) : undefined;
 			const npc = area?.npcs.find((candidate) => candidate.id === event.npcId);
 			if (session && area && npc) {
 				const currentVisual = npcVisualsRef.current.get(event.npcId);
+				const facing =
+					event.type === "enemyAttackWindup"
+						? event.direction
+						: toVisualFacing(event.facing);
 				npcVisualsRef.current.set(
 					event.npcId,
 					currentVisual?.areaId === area.id
-						? { ...currentVisual, facing: toVisualFacing(event.facing) }
+						? { ...currentVisual, facing }
 						: resetVisualEntityState(
 								session.currentAreaId,
 								{ x: npc.x, y: npc.y },
-								toVisualFacing(event.facing),
+								facing,
 							),
 				);
 			}
+			if (event.type === "enemyAttackWindup" && !event.clip) {
+				const actor = characterAnimationControllersRef.current.get(event.npcId);
+				if (event.weapon === "sword")
+					actor?.syncSwordReady?.(true, event.durationMs);
+				if (event.weapon === "bow") actor?.syncBowDraw(1);
+			}
+			if (event.type === "enemyAttackWindup" && event.clip)
+				characterAnimationControllersRef.current
+					.get(event.npcId)
+					?.triggerNpcAttack(event.clip, event.durationMs);
+			return;
+		}
+		if (event.type === "guardContact") {
+			characterAnimationControllersRef.current
+				.get("runtime_player")
+				?.triggerGuardImpact?.();
+			contactFeedback(
+				event.parry ? "Parry / Riposte F" : "Block",
+				event.parry ? "parry" : "steel",
+			);
+			return;
+		}
+		if (event.type === "enemyStaggered") {
+			characterAnimationControllersRef.current
+				.get(event.npcId)
+				?.triggerHit(true);
+			return;
+		}
+		if (event.type === "enemyAttackStrike") {
+			const controller = characterAnimationControllersRef.current.get(
+				event.npcId,
+			);
+			if (event.clip) controller?.triggerNpcAttack(event.clip);
+			else if (event.impactMs !== undefined)
+				controller?.triggerAttack(event.weapon, event.impactMs);
+			else if (event.weapon) controller?.triggerAttack(event.weapon);
+			else controller?.triggerAttack();
 			return;
 		}
 		if (event.type === "stateChanged" || event.type === "combatChanged") {
@@ -1321,9 +1660,11 @@ export function ThreeRuntimePanel({
 			return;
 		}
 		if (event.type === "playerDamaged" && event.damage > 0) {
-			characterAnimationControllersRef.current
-				.get(event.npcId)
-				?.triggerAttack();
+			contactFeedback("Hit", "hit");
+			if (!event.patterned)
+				characterAnimationControllersRef.current
+					.get(event.npcId)
+					?.triggerAttack();
 			if (event.health > 0)
 				characterAnimationControllersRef.current
 					.get("runtime_player")
@@ -1348,14 +1689,49 @@ export function ThreeRuntimePanel({
 							y: bowAimRef.current.direction.z,
 						}
 					: {
-							...(getSession()?.playerFacing ?? { x: 0, y: 1 }),
+							...(playerVisualRef.current?.facing ??
+								getSession()?.playerFacing ?? { x: 0, y: 1 }),
 						};
-			characterAnimationControllersRef.current
-				.get("runtime_player")
-				?.triggerAttack(event.weapon);
+			const controller =
+				characterAnimationControllersRef.current.get("runtime_player");
+			if (event.impactMs !== undefined)
+				controller?.triggerAttack(event.weapon, event.impactMs);
+			else controller?.triggerAttack(event.weapon);
+			return;
+		}
+		if (event.type === "bladeDeflected") {
+			const opponent = characterAnimationControllersRef.current.get(
+				event.npcId,
+			);
+			opponent?.syncSwordReady?.(true);
+			opponent?.triggerGuardImpact?.();
+			if (event.parry)
+				characterAnimationControllersRef.current
+					.get("runtime_player")
+					?.triggerHit(true);
+			contactFeedback(
+				event.parry ? "Your blade is turned" : "Steel on steel",
+				event.parry ? "parry" : "steel",
+			);
 			return;
 		}
 		if (event.type === "npcDefeated") {
+			const session = getSession();
+			const area = session && getArea(session);
+			if (
+				area?.encounter &&
+				session &&
+				!area.npcs.some((n) =>
+					isNpcAttackable(
+						n,
+						session.runtimeState.npcs[n.id],
+						session.defeatedNpcIds,
+					),
+				)
+			) {
+				boutFinished.current = true;
+				setMouseLookActive(false);
+			}
 			// Start death before npcRemoved decides whether this loaded visual can finish locally.
 			characterAnimationControllersRef.current
 				.get(event.npcId)
@@ -1387,8 +1763,17 @@ export function ThreeRuntimePanel({
 			removeNpcPresentationRef.current?.(event.npcId);
 			return;
 		}
-		if (event.type === "npcDamaged" && event.damage > 0 && event.health > 0)
-			characterAnimationControllersRef.current.get(event.npcId)?.triggerHit();
+		if (event.type === "npcDamaged" && event.damage > 0)
+			contactFeedback("Strike lands", "hit");
+		if (event.type === "npcDamaged" && event.damage > 0 && event.health > 0) {
+			const state = getSession()?.enemyAttacks.get(event.npcId);
+			const phase = state?.pending?.phase;
+			// A hit may shorten a tell only when shared combat cancelled the strike.
+			if (phase !== "windup" && phase !== "strike")
+				characterAnimationControllersRef.current
+					.get(event.npcId)
+					?.triggerHit((state?.staggerUntil ?? 0) > performance.now());
+		}
 		if (
 			event.type === "stateChanged" ||
 			event.type === "combatChanged" ||
@@ -1609,15 +1994,13 @@ export function ThreeRuntimePanel({
 		const moveStartMs = getContinuousPlayerMoveStartMs(
 			now,
 			session.nextMoveAt,
-			continuingHeld &&
-				!!session.traversal &&
-				!session.playerVehicleState.active,
+			continuingHeld && !!session.traversal,
 		);
 		const move = attemptPlayerMove(
 			session,
 			direction,
 			moveStartMs,
-			session.traversal && !session.playerVehicleState.active ? 0.2 : 1,
+			session.traversal ? 0.2 : 1,
 		);
 		if (move.type === "blocked") {
 			playerVisualRef.current = playerVisualRef.current
@@ -1644,9 +2027,10 @@ export function ThreeRuntimePanel({
 			},
 			moveStartMs,
 		);
-		setStatus(
-			`Moved to ${Number(move.to.x.toFixed(2))}, ${Number(move.to.y.toFixed(2))}.`,
-		);
+		if (!area.encounter)
+			setStatus(
+				`Moved to ${Number(move.to.x.toFixed(2))}, ${Number(move.to.y.toFixed(2))}.`,
+			);
 		const handledTouch = move.touchTargets.some((target) =>
 			runTouchTarget(target),
 		);
@@ -1680,17 +2064,7 @@ export function ThreeRuntimePanel({
 			return;
 		}
 
-		const target = findNearestInteractableTarget({
-			area,
-			collectedPickupIds: session.collectedPickupIds,
-			defeatedNpcIds: session.defeatedNpcIds,
-			playerPosition: session.traversal?.position ?? session.playerPosition,
-			playerFacing: session.playerFacing,
-			traversal: session.traversal,
-			firedInteractionIds: session.firedInteractionIds,
-			project: session.project,
-			runtimeState: session.runtimeState,
-		});
+		const target = findInteractionTarget(session, area);
 		if (!target) {
 			setStatus("Nothing to interact with.");
 			return;
@@ -1699,6 +2073,20 @@ export function ThreeRuntimePanel({
 		if (target.type === "pickup") {
 			collectRuntimePickup(session, target.pickup, handleObjectEvent);
 			return;
+		}
+		if (target.type === "npc") {
+			queueStoryEvent(session, {
+				type: "npc",
+				areaId: area.id,
+				npcId: target.id,
+			});
+		}
+		if (target.type === "eventBlock") {
+			queueStoryEvent(session, {
+				type: "mapEvent",
+				areaId: area.id,
+				eventBlockId: target.id,
+			});
 		}
 
 		fireRuntimeTrigger(
@@ -1723,13 +2111,6 @@ export function ThreeRuntimePanel({
 	}
 
 	useEffect(() => {
-		pendingCutsceneRef.current = pendingCutscene;
-		if (pendingCutscene) {
-			setMouseLookActive(false);
-		}
-	}, [pendingCutscene, setMouseLookActive]);
-
-	useEffect(() => {
 		gameOverRef.current = gameOver;
 		if (gameOver) {
 			setMouseLookActive(false);
@@ -1743,7 +2124,35 @@ export function ThreeRuntimePanel({
 			const session = initialSave
 				? restoreGameSave(project, initialSave)
 				: createRuntimeSession(project);
+			if (cinematicPreview) {
+				cinematicPreviewStartedAt.current = performance.now();
+				const sequence = cinematicPreview.current.sequence;
+				const previewArea = session.project.areas.find(
+					(entry) => entry.id === sequence.areaId,
+				);
+				if (!previewArea)
+					throw new Error("Choose an existing area for this 3D sequence.");
+				session.currentAreaId = previewArea.id;
+				const spawn = previewArea.eventBlocks.find(
+					(entry) => entry.kind === "spawn",
+				);
+				session.playerPosition = {
+					x: spawn?.x ?? Math.floor((previewArea.width - 1) / 2),
+					y: spawn?.y ?? Math.floor((previewArea.height - 1) / 2),
+				};
+			}
 			sessionRef.current = session;
+			const startArea = getArea(session);
+			boutFinished.current =
+				!!startArea?.encounter &&
+				!startArea.npcs.some((n) =>
+					isNpcAttackable(
+						n,
+						session.runtimeState.npcs[n.id],
+						session.defeatedNpcIds,
+					),
+				);
+			cinematicPlaybackRef.current = undefined;
 			previousBuildInputsRef.current = null;
 			resetPresentationVisuals(session, {
 				resetCameraMode: true,
@@ -1764,12 +2173,15 @@ export function ThreeRuntimePanel({
 			setStatus(initialSave ? "Saved game continued." : "3D runtime started.");
 
 			setDialogueNode(null);
-			if (!initialSave)
+			if (!cinematicPreview && !initialSave) {
+				initializeRuntimeStory(session, true);
 				startRuntimeSession(
 					session,
 					(onDone) => fireRuntimeTrigger({ type: "on_game_start" }, onDone),
 					handleProgressionEvent,
 				);
+				tickStory(session);
+			}
 			nextRebuildReasonRef.current = "initial runtime start";
 		} catch (error) {
 			sessionRef.current = null;
@@ -1785,14 +2197,15 @@ export function ThreeRuntimePanel({
 			sessionRef.current = null;
 			resetPresentationVisuals(null);
 		};
-	}, [project, initialSave]);
+	}, [project, initialSave, cinematicPreview]);
 
 	useEffect(() => {
 		if (!saveSessionRef) return;
 		saveSessionRef.current = () => {
 			const session = getSession();
 			if (!session) throw new Error("Game is still starting.");
-			assertGameSaveSafe(session, gameplayBlocked(session));
+			tickStory(session);
+			assertGameSaveSafe(session, gameplayBlocked(session, false));
 			return session;
 		};
 		return () => {
@@ -1802,7 +2215,7 @@ export function ThreeRuntimePanel({
 
 	useEffect(() => {
 		const handleKeyDown = (event: KeyboardEvent) => {
-			if (event.defaultPrevented) return;
+			if (cinematicPreview || event.defaultPrevented) return;
 			if (
 				event.target instanceof HTMLElement &&
 				/INPUT|TEXTAREA|SELECT/.test(event.target.tagName)
@@ -1813,12 +2226,39 @@ export function ThreeRuntimePanel({
 				["e", "enter", "escape", "i"].includes(event.key.toLowerCase())
 			)
 				return;
+			const live = getSession();
+			if (
+				live &&
+				getArea(live)?.encounter &&
+				!inventoryOpenRef.current &&
+				event.code === "KeyM" &&
+				!event.repeat
+			) {
+				event.preventDefault();
+				openBoutMenu();
+				return;
+			}
+			if (boutWaiting.current || boutFinished.current) return;
 			if (event.key.toLowerCase() === "i") {
 				event.preventDefault();
 				toggleInventory();
 				return;
 			}
 			if (inventoryOpenRef.current) return;
+			const cutscene = pendingCutsceneRef.current;
+			if (cutscene) {
+				if (event.key === "Enter" && event.target instanceof HTMLButtonElement)
+					return;
+				if (
+					event.key === "Escape" ||
+					event.key.toLowerCase() === "e" ||
+					event.key === "Enter"
+				) {
+					event.preventDefault();
+					finishCutscene(cutscene);
+				}
+				return;
+			}
 			if (
 				getSession()?.dialogue &&
 				["e", "E", "Enter", "Escape"].includes(event.key)
@@ -1830,14 +2270,6 @@ export function ThreeRuntimePanel({
 				else if (dialogueNode?.type !== "choice") advanceConversation();
 				return;
 			}
-			if (
-				pendingCutsceneRef.current &&
-				["e", "E", "Enter", "Escape"].includes(event.key)
-			) {
-				event.preventDefault();
-				pendingCutsceneRef.current.onContinue();
-				return;
-			}
 			if (event.key === "Escape" && mouseLookActiveRef.current) {
 				event.preventDefault();
 				setMouseLookActive(false);
@@ -1845,12 +2277,17 @@ export function ThreeRuntimePanel({
 			}
 
 			const session = getSession();
-			const direction = keyToDirection(event);
 			if (
-				session?.traversal &&
-				!session.playerVehicleState.active &&
-				direction
+				session &&
+				event.code === "KeyQ" &&
+				!isRuntimeGameplayBlocked(session, gameplayBlocked(session))
 			) {
+				if (!event.repeat && raiseGuard(session, performance.now()))
+					setStatus("Guard raised.");
+				return;
+			}
+			const direction = keyToDirection(event);
+			if (session?.traversal && direction) {
 				if (isRuntimeGameplayBlocked(session, gameplayBlocked(session))) return;
 				event.preventDefault();
 				if (event.repeat) return;
@@ -1886,7 +2323,8 @@ export function ThreeRuntimePanel({
 			if (session && (action === "jump" || action === "attack")) {
 				event.preventDefault();
 				if (
-					(event.repeat && action === "jump") ||
+					(event.repeat &&
+						(action === "jump" || !!equippedMeleeProfile(session))) ||
 					isRuntimeGameplayBlocked(session, gameplayBlocked(session))
 				)
 					return;
@@ -1902,6 +2340,7 @@ export function ThreeRuntimePanel({
 							area,
 							performance.now(),
 							handleCombatEvent,
+							playerVisualRef.current?.facing,
 						);
 				}
 				return;
@@ -1931,6 +2370,7 @@ export function ThreeRuntimePanel({
 
 		const handleKeyUp = (event: KeyboardEvent) => {
 			const session = getSession();
+			if (session && event.code === "KeyQ") releaseGuard(session);
 			if (
 				session &&
 				getThreeRuntimeAction(event) === "attack" &&
@@ -1952,16 +2392,19 @@ export function ThreeRuntimePanel({
 		};
 		const clearKeys = () => {
 			const session = getSession();
-			if (session) cancelRuntimeBowDraw(session);
+			if (session) {
+				cancelRuntimeBowDraw(session);
+				releaseGuard(session);
+			}
 			heldMovementKeys.current.clear();
 			heldSprintKeys.current.clear();
 		};
-		const interval = window.setInterval(() => {
+		const poll = () => {
 			const current = getSession();
 			if (
 				!current?.traversal ||
-				current.playerVehicleState.active ||
-				!heldMovementKeys.current.size
+				!heldMovementKeys.current.size ||
+				performance.now() < current.nextMoveAt
 			)
 				return;
 			const direction = [...heldMovementKeys.current.values()].reduce(
@@ -1977,7 +2420,9 @@ export function ThreeRuntimePanel({
 					}),
 					true,
 				);
-		}, 16);
+		};
+		pollHeldMovement.current = poll;
+		const interval = window.setInterval(poll, 16);
 		window.addEventListener("keydown", handleKeyDown);
 		window.addEventListener("keyup", handleKeyUp);
 		window.addEventListener("blur", clearKeys);
@@ -1986,38 +2431,47 @@ export function ThreeRuntimePanel({
 			window.removeEventListener("keyup", handleKeyUp);
 			window.removeEventListener("blur", clearKeys);
 			window.clearInterval(interval);
+			pollHeldMovement.current = undefined;
 		};
 	});
 
+	// biome-ignore lint/correctness/useExhaustiveDependencies: The prompt reads the current session and overlay refs.
 	useEffect(() => {
 		const refresh = () => {
 			const current = getSession();
 			const currentArea = current ? getArea(current) : undefined;
-			if (!current || !currentArea || gameplayBlocked(current)) {
+			if (
+				!current ||
+				!currentArea ||
+				isPlayerAirborne(current) ||
+				isRuntimeGameplayBlocked(current, gameplayBlocked(current))
+			) {
 				setPrimaryPrompt("");
 				return;
 			}
-			const target = findNearestInteractableTarget({
-				area: currentArea,
-				project: current.project,
-				playerPosition: current.traversal?.position ?? current.playerPosition,
-				playerFacing: current.playerFacing,
-				traversal: current.traversal,
-				runtimeState: current.runtimeState,
-				collectedPickupIds: current.collectedPickupIds,
-				defeatedNpcIds: current.defeatedNpcIds,
-				firedInteractionIds: current.firedInteractionIds,
-			});
+			const vehicle = current.playerVehicleState;
+			if (vehicle.active) {
+				const canLeave = getRuntimeVehicleDismountTarget(current, currentArea)
+					?.target.canDismount;
+				setPrimaryPrompt(
+					vehicle.vehicleType === "boat"
+						? canLeave
+							? "E — Disembark"
+							: "Steer to a dock or shore to disembark"
+						: canLeave
+							? "E — Dismount"
+							: "Move to clear ground to dismount",
+				);
+				return;
+			}
 			setPrimaryPrompt(
-				current.playerVehicleState.active
-					? "E — Dismount"
-					: interactionPrompt(current, target),
+				interactionPrompt(current, findInteractionTarget(current, currentArea)),
 			);
 		};
 		refresh();
 		const timer = window.setInterval(refresh, 100);
 		return () => window.clearInterval(timer);
-	});
+	}, []);
 
 	// biome-ignore lint/correctness/useExhaustiveDependencies: NPC ticking reads current sessionRef state.
 	useEffect(() => {
@@ -2028,13 +2482,18 @@ export function ThreeRuntimePanel({
 		const interval = window.setInterval(() => {
 			const session = getSession();
 			const area = session ? getArea(session) : undefined;
+			if (area?.encounter) return;
 			if (
 				session &&
 				area &&
 				!isRuntimeGameplayBlocked(session, gameplayBlocked(session))
 			) {
 				const tickStartedAt = performance.now();
-				tickRuntimeNpcs(session, area, performance.now(), handleNpcEvent);
+				advanceHeldGuard(session, tickStartedAt);
+				advanceRuntimeMelee(session, area, tickStartedAt, handleCombatEvent);
+				tickRuntimeNpcs(session, area, tickStartedAt, handleNpcEvent, {
+					world: traversalWorldRef.current ?? undefined,
+				});
 				diagnostics.recordRuntimeTick(performance.now() - tickStartedAt);
 			}
 		}, 50);
@@ -2050,6 +2509,90 @@ export function ThreeRuntimePanel({
 		if (!host || !session || !area) {
 			return undefined;
 		}
+		const runtimeArea: GameArea = {
+			...area,
+			// Spawn helpers stay in Edit; the player's feet and shadow sit on the
+			// authored ground in Play. This copy is only used to build visual markers.
+			eventBlocks: area.eventBlocks.filter(
+				(block) => block.kind === "area_link",
+			),
+			npcs: area.npcs.filter((npc) => !session.defeatedNpcIds.has(npc.id)),
+			pickups: area.pickups.filter(
+				(pickup) =>
+					!isPickupCollected(
+						pickup,
+						session.runtimeState,
+						session.collectedPickupIds,
+					),
+			),
+		};
+		const runtimeMarkers = areaEntitiesToMarkers(
+			runtimeArea,
+			session.project.objects,
+			session.project.npcs,
+			true,
+			terrainRenderMode,
+			session.project.characterAssets,
+			session.project.assetCreator?.variants,
+		);
+		const playerRenderVisual = resolveThreeCharacterVisual(
+			{
+				kind: "player",
+				name: session.project.player.name,
+				threeVisual: session.project.player.threeVisual,
+			},
+			session.project.characterAssets,
+			session.project.assetCreator?.variants,
+		);
+		const benchmarkMode =
+			import.meta.env.MODE === "test"
+				? new URLSearchParams(window.location.search).get("sceneryBatching")
+				: null;
+		const batchingMode =
+			cinematicPreview || benchmarkMode === "off"
+				? "off"
+				: benchmarkMode === "instances"
+					? "instances"
+					: "lod";
+		const farModels = new Set(
+			batchingMode === "lod"
+				? runtimeMarkers.flatMap((marker) => {
+						const model =
+							marker.kind === "object" &&
+							isStaticSceneryAsset(marker.visual?.asset) &&
+							marker.visual?.asset?.distantModel;
+						return model ? [model] : [];
+					})
+				: [],
+		);
+		const assets = watchSceneAssetLoads(
+			[
+				...runtimeMarkers.map((marker) => marker.visual?.asset),
+				...farModels,
+				playerRenderVisual.asset,
+			],
+			setModelProgress,
+			() => {
+				nextRebuildReasonRef.current = "asset state changed";
+				setRenderVersion((version) => version + 1);
+			},
+		);
+		if (cinematicPreview && assets.pending) return assets.cancel;
+		let renderer: THREE.WebGLRenderer;
+		try {
+			rendererRef.current ??= new THREE.WebGLRenderer({ antialias: true });
+			renderer = rendererRef.current;
+			setMountError(null);
+		} catch (error) {
+			assets.cancel();
+			setMountError(
+				error instanceof Error
+					? error.message
+					: "Three.js renderer could not be created.",
+			);
+			return;
+		}
+		let live = true;
 		const nextBuildInputs: ThreeRuntimeBuildInputs = {
 			areaId: area.id,
 			renderVersion,
@@ -2060,7 +2603,6 @@ export function ThreeRuntimePanel({
 			nextBuildInputs,
 			nextRebuildReasonRef.current,
 		);
-		previousBuildInputsRef.current = nextBuildInputs;
 		const sceneBuildStartedAt = performance.now();
 		const traversalWorld = createTraversalWorld(
 			session.project,
@@ -2089,14 +2631,43 @@ export function ThreeRuntimePanel({
 				);
 		} else session.traversal = undefined;
 
+		// The destination's collision world is live as soon as gameplay enters
+		// the area. Give cold models one short window to settle together, then
+		// show playable fallback markers if a request is slow.
+		if (assets.pending && rebuildReason === "area changed") {
+			const now = performance.now();
+			if (waitingForAreaModels.current?.area !== area)
+				waitingForAreaModels.current = {
+					area,
+					deadline: now + AREA_MODEL_GRACE_MS,
+				};
+			const wait = waitingForAreaModels.current;
+			if (now < wait.deadline) {
+				const timer = window.setTimeout(() => {
+					wait.deadline = 0;
+					setRenderVersion((version) => version + 1);
+				}, wait.deadline - now);
+				return () => {
+					window.clearTimeout(timer);
+					assets.cancel();
+				};
+			}
+		}
+		waitingForAreaModels.current = null;
+		previousBuildInputsRef.current = nextBuildInputs;
+
 		syncPlayerVisual(session);
 		syncNpcVisuals(session, area);
 
 		host.replaceChildren();
 		const scene = new THREE.Scene();
-		const collisionDebug = createTraversalDebugGroup(traversalWorld, area);
-		scene.add(collisionDebug);
-		const camera = new THREE.PerspectiveCamera(55, 4 / 3, 0.1, 1000);
+		let collisionDebug: THREE.Group | undefined;
+		const camera = new THREE.PerspectiveCamera(
+			55,
+			(host.clientWidth || 640) / (host.clientHeight || 480),
+			0.1,
+			1000,
+		);
 		const initialPlayerVisual =
 			playerVisualRef.current ??
 			resetVisualEntityState(
@@ -2136,7 +2707,7 @@ export function ThreeRuntimePanel({
 				position: { ...rig.position },
 			};
 		};
-		const applyInspectCamera = () => {
+		const getInspectCameraRig = () => {
 			const cameraBounds = getOrbitCameraBounds(
 				getRuntimeCameraDimensions(area),
 			);
@@ -2151,10 +2722,10 @@ export function ThreeRuntimePanel({
 				inspectCamera,
 				cameraBounds,
 			);
-			applyCameraRig({
+			return {
 				lookAt: getOrbitCameraLookTarget(inspectCameraRef.current),
 				position: getOrbitCameraPosition(inspectCameraRef.current),
-			});
+			};
 		};
 		applyCameraRig(cameraRig);
 		const renderObjects: Array<{
@@ -2173,8 +2744,13 @@ export function ThreeRuntimePanel({
 		};
 
 		const terrainRebuildStartedAt = performance.now();
-		const waterPresentation = createWaterPresentationState();
+		const waterPresentation = createWaterPresentationState(
+			area.theme?.atmosphere,
+		);
 		const groundPresentation = createGroundPresentation(area);
+		const terrainTextures = [groundPresentation.ready];
+		setGroundPending(true);
+		let terrainReady = !groundPresentation.ready;
 		let terrainMeshCount = 0;
 		let terrainTriangleCount = 0;
 		let terrainVertexCount = 0;
@@ -2244,11 +2820,18 @@ export function ThreeRuntimePanel({
 			area,
 			waterPresentation.waterMaterial,
 			terrainRenderMode,
+			(ready) => terrainTextures.push(ready),
 		).forEach((mesh) => {
 			addRenderObject(mesh);
 		});
-		const coastlineTriangleCount = coastlinePresentation.meshes.length * 2;
-		const coastlineVertexCount = coastlinePresentation.meshes.length * 4;
+		void Promise.all(terrainTextures).then(() => {
+			if (!live) return;
+			terrainReady = true;
+			setGroundPending(false);
+		});
+
+		const coastlineTriangleCount = coastlinePresentation.edges.length * 4;
+		const coastlineVertexCount = coastlinePresentation.edges.length * 8;
 		diagnostics.recordTerrainRebuild({
 			coastlineEdgeCount: coastlinePresentation.edges.length,
 			durationMs: performance.now() - terrainRebuildStartedAt,
@@ -2260,23 +2843,6 @@ export function ThreeRuntimePanel({
 			waterMeshCount: waterSurfaceMeshCount,
 		});
 
-		const runtimeArea: GameArea = {
-			...area,
-			// Spawn helpers stay in Edit; the player's feet and shadow sit on the
-			// authored ground in Play. This copy is only used to build visual markers.
-			eventBlocks: area.eventBlocks.filter(
-				(block) => block.kind === "area_link",
-			),
-			npcs: area.npcs.filter((npc) => !session.defeatedNpcIds.has(npc.id)),
-			pickups: area.pickups.filter(
-				(pickup) =>
-					!isPickupCollected(
-						pickup,
-						session.runtimeState,
-						session.collectedPickupIds,
-					),
-			),
-		};
 		const npcRenderGroups = new Map<string, THREE.Group>();
 		const npcRenderVisuals = new Map<string, ResolvedThreeVisual | undefined>();
 		const characterAnimationControllers = new Map<
@@ -2316,6 +2882,10 @@ export function ThreeRuntimePanel({
 				sourceAssetIds: Array.from(sourceAssetIds),
 			});
 		};
+		const npcAttachments = new Map<
+			string,
+			ReturnType<typeof createThreeWeaponAttachment>
+		>();
 		const addCharacterAnimationController = (
 			id: string,
 			group: THREE.Group,
@@ -2325,15 +2895,40 @@ export function ThreeRuntimePanel({
 			if (
 				!usedAsset ||
 				visual?.mode !== "asset" ||
-				visual.asset.category !== "character"
+				(visual.asset.category !== "character" &&
+					!(visual.asset.category === "vehicle" && visual.asset.animations))
 			) {
 				return;
+			}
+			const npc = runtimeArea.npcs.find((candidate) => candidate.id === id);
+			const behaviour =
+				npc &&
+				resolveNPCInstance(
+					session.project.npcs.find(
+						(definition) => definition.id === npc.npcDefinitionId,
+					),
+					npc,
+				).enemyBehaviour;
+			const attacks = behaviour?.attacks;
+			const weapon =
+				behaviour?.weapon === "bow"
+					? BOW
+					: behaviour?.weapon === "sword"
+						? SWORD
+						: undefined;
+			if (weapon && resolveCharacterHand(group, weapon.socket)) {
+				const attachment = createThreeWeaponAttachment(group, diagnostics);
+				attachment.sync(weapon, false, behaviour?.weaponAssetId);
+				npcAttachments.set(id, attachment);
 			}
 			characterAnimationControllers.set(
 				id,
 				createThreeCharacterAnimationController({
 					asset: visual.asset,
 					root: group,
+					npcAttackClips: attacks?.flatMap(({ windupClip, strikeClip }) =>
+						[windupClip, strikeClip].filter((clip) => clip !== undefined),
+					),
 					attackVariants:
 						id === "runtime_player"
 							? {
@@ -2348,27 +2943,12 @@ export function ThreeRuntimePanel({
 										? { bow: BOW.attackAnimation }
 										: {}),
 								}
-							: undefined,
+							: weapon
+								? { [weapon.id]: weapon.attackAnimation }
+								: undefined,
 				}),
 			);
 		};
-		let assetStateChangeQueued = false;
-		const handleAssetStateChange = () => {
-			if (assetStateChangeQueued) {
-				return;
-			}
-			assetStateChangeQueued = true;
-			nextRebuildReasonRef.current = "asset state changed";
-			setRenderVersion((version) => version + 1);
-		};
-		const runtimeMarkers = areaEntitiesToMarkers(
-			runtimeArea,
-			session.project.objects,
-			session.project.npcs,
-			true,
-			terrainRenderMode,
-			session.project.characterAssets,
-		);
 		const openedLabels: {
 			id: string;
 			flag?: string;
@@ -2383,20 +2963,77 @@ export function ThreeRuntimePanel({
 			}
 		>();
 		const markerGroups = new Map<string, THREE.Group>();
+		const staticScenery: THREE.Group[] = [];
+		const batchCandidates: SceneryMarker[] = [];
+		const objectsById = new Map(
+			area.objects.map((object) => [object.id, object]),
+		);
+		const definitionsById = new Map(
+			session.project.objects.map((definition) => [definition.id, definition]),
+		);
+		const vehicles = new Map<
+			string,
+			{
+				group: THREE.Group;
+				visual?: ResolvedThreeVisual;
+				mountRider?: ReturnType<typeof createVehicleSeat>;
+				parkedObject: GameArea["objects"][number];
+			}
+		>();
 		const markerRenderResults = runtimeMarkers.map((marker) => {
 			const renderResult = createThreeVisualMarkerGroup(marker, {
 				diagnostics,
-				onAssetStateChange: handleAssetStateChange,
 			});
 			const { group } = renderResult;
 			markerGroups.set(marker.id, group);
 			const object =
-				marker.kind === "object"
-					? area.objects.find((o) => o.id === marker.id)
+				marker.kind === "object" || marker.kind === "vehicle"
+					? objectsById.get(marker.id)
 					: undefined;
 			const behaviour = object
 				? resolveObjectBehaviour(session.project, object)
 				: undefined;
+			if (
+				!cinematicPreview &&
+				object &&
+				behaviour?.type === "none" &&
+				renderResult.usedAsset &&
+				staticShadowAssetIds.has(renderResult.assetDefinitionId ?? "")
+			)
+				staticScenery.push(group);
+			if (
+				batchingMode !== "off" &&
+				object &&
+				marker.kind === "object" &&
+				behaviour?.type === "none" &&
+				!(
+					object.interaction ??
+					definitionsById.get(object.objectDefinitionId)?.defaultInteraction
+				) &&
+				renderResult.usedAsset &&
+				!renderResult.assetAnalysis?.animationClips.length &&
+				isStaticSceneryAsset(marker.visual?.asset)
+			)
+				batchCandidates.push({
+					id: marker.id,
+					group,
+					farModelId: marker.visual?.asset?.distantModel?.id,
+				});
+			if (object && behaviour?.type === "vehicle") {
+				const seat = marker.visual?.asset?.mountedSeat;
+				vehicles.set(marker.id, {
+					group,
+					visual: marker.visual,
+					parkedObject: object,
+					mountRider: seat && createVehicleSeat(group, seat),
+				});
+				addCharacterAnimationController(
+					marker.id,
+					group,
+					marker.visual,
+					renderResult.usedAsset,
+				);
+			}
 			if (behaviour?.type === "container") {
 				if (renderResult.usedAsset && marker.visual?.asset?.propAnimations) {
 					propAnimations.set(marker.id, {
@@ -2461,14 +3098,18 @@ export function ThreeRuntimePanel({
 			return renderResult;
 		});
 
-		const playerRenderVisual = resolveThreeCharacterVisual(
-			{
-				kind: "player",
-				name: session.project.player.name,
-				threeVisual: session.project.player.threeVisual,
-			},
-			session.project.characterAssets,
+		const sceneryBatches = batchStaticScenery(
+			scene,
+			batchCandidates,
+			loadDistantFoliageMeshes(farModels),
 		);
+		if (import.meta.env.MODE === "test")
+			renderer.domElement.dataset.sceneryBatching = JSON.stringify({
+				enabled: batchingMode !== "off",
+				mode: batchingMode,
+				...sceneryBatches.stats,
+			});
+
 		const playerRenderResult = createThreeVisualMarkerGroup(
 			createRuntimePlayerMarker(
 				area,
@@ -2478,10 +3119,15 @@ export function ThreeRuntimePanel({
 			),
 			{
 				diagnostics,
-				onAssetStateChange: handleAssetStateChange,
 			},
 		);
 		const playerMesh = playerRenderResult.group;
+		const riderHips =
+			playerMesh.getObjectByName("pelvis") ??
+			playerMesh.getObjectByName("Hips");
+		let lastRiddenId: string | undefined;
+		let riderLean = 0;
+		let riderPitch = 0;
 		const weaponAttachment = createThreeWeaponAttachment(
 			playerMesh,
 			diagnostics,
@@ -2508,6 +3154,12 @@ export function ThreeRuntimePanel({
 		addRenderObject(playerMesh, {
 			disposeResources: !playerRenderResult.usedAsset,
 		});
+		failedModels.current = [...markerRenderResults, playerRenderResult].flatMap(
+			(result) =>
+				result.assetStatus === "error" && result.assetDefinitionId
+					? [result.assetDefinitionId]
+					: [],
+		);
 		setMissingAssets(
 			[...markerRenderResults, playerRenderResult].some(
 				(result) =>
@@ -2564,14 +3216,7 @@ export function ThreeRuntimePanel({
 				const [result] = markerRenderResults.splice(index, 1);
 				result.disposePresentation?.();
 				if (!result.usedAsset) disposePlaceholderObject(group);
-				else {
-					const skeletons = new Set<THREE.Skeleton>();
-					group.traverse((o) => {
-						if ((o as THREE.SkinnedMesh).isSkinnedMesh)
-							skeletons.add((o as THREE.SkinnedMesh).skeleton);
-					});
-					for (const skeleton of skeletons) skeleton.dispose();
-				}
+				else disposeCloneSkeletons(group);
 			}
 			const renderIndex = renderObjects.findIndex((r) => r.object === group);
 			if (renderIndex >= 0) renderObjects.splice(renderIndex, 1);
@@ -2586,6 +3231,8 @@ export function ThreeRuntimePanel({
 			dyingNpcs.delete(npcId);
 			const group = npcRenderGroups.get(npcId);
 			if (!group) return;
+			npcAttachments.get(npcId)?.dispose();
+			npcAttachments.delete(npcId);
 			characterAnimationControllers.get(npcId)?.dispose();
 			characterAnimationControllers.delete(npcId);
 			npcRenderGroups.delete(npcId);
@@ -2598,14 +3245,7 @@ export function ThreeRuntimePanel({
 			const [result] = markerRenderResults.splice(resultIndex, 1);
 			result.disposePresentation?.();
 			if (result.usedAsset) {
-				// Skeleton clones own their bone textures; GLTF geometry/materials
-				// remain shared with the loader cache and surviving actors.
-				const skeletons = new Set<THREE.Skeleton>();
-				group.traverse((object) => {
-					const mesh = object as THREE.SkinnedMesh;
-					if (mesh.isSkinnedMesh) skeletons.add(mesh.skeleton);
-				});
-				for (const skeleton of skeletons) skeleton.dispose();
+				disposeCloneSkeletons(group);
 			} else {
 				disposePlaceholderObject(group);
 			}
@@ -2631,36 +3271,53 @@ export function ThreeRuntimePanel({
 			} else removeNpcPresentation(npcId);
 		};
 
-		let renderer: THREE.WebGLRenderer;
-		try {
-			renderer = new THREE.WebGLRenderer({ antialias: true });
-		} catch (error) {
-			for (const prop of propAnimations.values()) prop.controller.dispose();
-			weaponAttachment.dispose();
-			characterAnimationControllers.forEach((controller) => {
-				controller.dispose();
-			});
-			if (
-				characterAnimationControllersRef.current ===
-				characterAnimationControllers
-			) {
-				characterAnimationControllersRef.current = new Map();
-			}
-			setMountError(
-				error instanceof Error
-					? error.message
-					: "Three.js renderer could not be created.",
-			);
-			return undefined;
-		}
 		renderer.domElement.setAttribute("aria-label", "Three runtime viewport");
 		renderer.domElement.tabIndex = 0;
 		const atmosphere = applyAtmosphere(scene, renderer, {
+			preset: area.theme?.atmosphere,
+			fogOverride: area.theme?.fog,
 			enableShadows: true,
 		});
+		sceneryBatches.setShadowLight(atmosphere.lights.sun);
+		const releaseShadowCache = cacheSceneryShadows(
+			scene,
+			[
+				...staticScenery.filter((root) => !sceneryBatches.replaced.has(root)),
+				...sceneryBatches.roots,
+			],
+			atmosphere.lights.sun,
+			renderer,
+		);
+		// These evening scenes have dense foliage in the shadow pass. Keep the
+		// previous map between updates while the main view renders each frame.
+		const moonShadow =
+			area.theme?.atmosphere === "moonlit" ||
+			area.theme?.atmosphere === "blue-hour"
+				? atmosphere.lights.sun.shadow
+				: undefined;
+		if (moonShadow) moonShadow.autoUpdate = false;
+		let lastMoonShadowMs = -Infinity;
 		renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
 		renderer.setSize(host.clientWidth || 640, host.clientHeight || 480, false);
+		const viewportObserver =
+			typeof ResizeObserver === "undefined"
+				? undefined
+				: new ResizeObserver(() => {
+						if (!host.clientWidth || !host.clientHeight) return;
+						camera.aspect = host.clientWidth / host.clientHeight;
+						camera.updateProjectionMatrix();
+						renderer.setSize(host.clientWidth, host.clientHeight, false);
+					});
+		viewportObserver?.observe(host);
 		host.appendChild(renderer.domElement);
+		const previewOrbit = cinematicPreview
+			? new OrbitControls(camera, renderer.domElement)
+			: undefined;
+		if (previewOrbit) {
+			previewOrbit.enabled = false;
+			previewOrbit.minDistance = 0.3;
+			previewOrbit.maxDistance = 140;
+		}
 		physicalInteractionRef.current = presentPhysicalInteraction;
 		removeNpcPresentationRef.current = finishNpcPresentation;
 		if (import.meta.env.DEV) {
@@ -2692,6 +3349,8 @@ export function ThreeRuntimePanel({
 		};
 		const handlePointerLockError = () => {
 			setMouseLookActive(false);
+			if (area.encounter && !boutWaiting.current)
+				setStatus("Click the arena to enable mouse look. M opens encounters.");
 		};
 		const handleFocusLoss = () => {
 			resumeInventoryMouseLookRef.current = false;
@@ -2700,7 +3359,10 @@ export function ThreeRuntimePanel({
 		const updateInspectCamera = (
 			updater: (state: OrbitCameraState) => OrbitCameraState,
 		) => {
-			if (cameraModeRef.current !== "inspect") {
+			if (
+				cameraModeRef.current !== "inspect" ||
+				pendingCutsceneRef.current?.cutscene.cinematic
+			) {
 				return;
 			}
 			const cameraBounds = getOrbitCameraBounds(
@@ -2719,6 +3381,8 @@ export function ThreeRuntimePanel({
 			);
 		};
 		const handlePointerDown = (event: PointerEvent) => {
+			if (cinematicPreview || pendingCutsceneRef.current?.cutscene.cinematic)
+				return;
 			if (cameraModeRef.current === "inspect") {
 				if (!event.altKey || (event.button !== 0 && event.button !== 1)) {
 					return;
@@ -2815,6 +3479,7 @@ export function ThreeRuntimePanel({
 					deltaX,
 					deltaY,
 					threeCameraConfig.pitchDegrees,
+					mouseLookOptionsRef.current,
 				);
 			}
 		};
@@ -2855,19 +3520,233 @@ export function ThreeRuntimePanel({
 			x: 0,
 			y: 0,
 		});
-		const arrowPresentation = session.project.items.some(
-			(item) => item.weapon === "bow",
-		)
+		const cinematicPointToWorld = (point: THREE.Vector3Like) => ({
+			x: point.x + cameraWorldOffset.x,
+			y: point.y,
+			z: point.z + cameraWorldOffset.z,
+		});
+		const cinematicPointToGrid = (point: THREE.Vector3Like) => ({
+			x: point.x - cameraWorldOffset.x,
+			y: point.y,
+			z: point.z - cameraWorldOffset.z,
+		});
+		const measureSubject: CinematicPreviewTransport["getSubjectGeometry"] = (
+			id,
+		) => {
+			const group =
+				id === "runtime_player" ? playerMesh : npcRenderGroups.get(id);
+			if (!group || !characterAnimationControllers.has(id)) return;
+			group.updateWorldMatrix(true, true);
+			let head: THREE.Bone | undefined;
+			group.traverse((node) => {
+				if (node instanceof THREE.Bone && /(^|[:_])head$/i.test(node.name))
+					head = node;
+			});
+			const bounds = new THREE.Box3().setFromObject(group);
+			return {
+				height: bounds.isEmpty() ? undefined : bounds.max.y - bounds.min.y,
+				head: head
+					? cinematicPointToGrid(head.getWorldPosition(new THREE.Vector3()))
+					: undefined,
+			};
+		};
+		if (cinematicPreview)
+			cinematicPreview.current.getSubjectGeometry = measureSubject;
+		const cinematicActorFacing = new Map<string, number>();
+		const applyCinematicFacing = (
+			id: string,
+			group: THREE.Group,
+			cue: CinematicActorCue | undefined,
+			visual: ResolvedThreeVisual | undefined,
+			deltaMs: number,
+		) => {
+			const previous = cinematicActorFacing.get(id);
+			const target =
+				cue?.face &&
+				interactionFacingYaw(
+					{ x: group.position.x, y: group.position.z },
+					{
+						x: cue.face.x + cameraWorldOffset.x,
+						y: cue.face.z + cameraWorldOffset.z,
+					},
+					visual?.rotationOffset,
+				);
+			if (previous === undefined && target === undefined) return;
+			const ordinaryYaw = group.rotation.y;
+			const yaw = advancePlayerYaw(
+				previous ?? ordinaryYaw,
+				target ?? ordinaryYaw,
+				deltaMs,
+			);
+			if (
+				target === undefined &&
+				Math.abs(Math.sin(yaw - ordinaryYaw)) < 0.001 &&
+				Math.cos(yaw - ordinaryYaw) > 0
+			) {
+				cinematicActorFacing.delete(id);
+				return;
+			}
+			cinematicActorFacing.set(id, yaw);
+			group.rotation.y = yaw;
+		};
+		const audio = createCinematicAudioController((issue) =>
+			cinematicPreview?.current.onAudioIssue(issue),
+		);
+		const animatedActors = new Set<string>();
+		const stopCinematicMedia = () => {
+			audio.sync(undefined, 0);
+			for (const id of animatedActors)
+				characterAnimationControllers
+					.get(id)
+					?.setCinematicAnimation?.(undefined);
+			animatedActors.clear();
+		};
+		stopCinematicMediaRef.current = stopCinematicMedia;
+		const assetsLoading =
+			playerRenderResult.assetStatus === "loading" ||
+			markerRenderResults.some((result) => result.assetStatus === "loading");
+		const arrowPresentation = areaHasArchery(session, area)
 			? createThreeArrowPresentation(scene, cameraWorldOffset, diagnostics)
 			: undefined;
 		let animationFrame = 0;
 		let lastFrameMs = performance.now();
+		let previewReady = false;
+		let previewSeekRevision = -1;
+		let clearanceTargetId: string | undefined;
+		let cinematicSolids = traversalWorld.solids;
+		const cinematicCameraView = (
+			sample: NonNullable<ReturnType<typeof sampleCinematicShot>>,
+		): CameraFollowRig => {
+			const rig = {
+				position: cinematicPointToWorld(sample.camera.position),
+				lookAt: cinematicPointToWorld(sample.camera.lookAt),
+			};
+			const { targetId, trackingOrigin } = sample.shot;
+			if (trackingOrigin && targetId) {
+				const target =
+					targetId === "runtime_player"
+						? playerMesh
+						: npcRenderGroups.get(targetId);
+				if (target) {
+					const origin = cinematicPointToWorld(trackingOrigin);
+					rig.lookAt.x += target.position.x - origin.x;
+					rig.lookAt.y += target.position.y - origin.y;
+					rig.lookAt.z += target.position.z - origin.z;
+				}
+			}
+			if (!sample.shot.clearance) return rig;
+			if (sample.shot.targetId !== clearanceTargetId) {
+				clearanceTargetId = sample.shot.targetId;
+				cinematicSolids = traversalWorld.solids.filter(
+					(solid) => solid.id !== clearanceTargetId,
+				);
+			}
+			const fraction = getCameraClearFraction(
+				{ ...traversalWorld, solids: cinematicSolids },
+				rig.lookAt,
+				rig.position,
+				cameraWorldOffset,
+			);
+			return fraction > 0.05 && fraction < 1
+				? applyCameraClearance(rig, fraction * 0.92)
+				: rig;
+		};
 		const render = () => {
 			const frameCallbackStartedAt = performance.now();
+			// A frame can fall between a segment deadline and the next input poll.
+			// Advance the shared transaction before sampling that frame's pose.
+			if (
+				heldMovementKeys.current.size &&
+				session.traversal &&
+				!session.traversal.lastReason &&
+				frameCallbackStartedAt >= session.nextMoveAt
+			)
+				pollHeldMovement.current?.();
 			const now = performance.now();
 			const deltaMs = now - lastFrameMs;
 			lastFrameMs = now;
 			diagnostics.recordFrameInterval(deltaMs);
+
+			if (
+				area.encounter &&
+				!isRuntimeGameplayBlocked(session, gameplayBlocked(session))
+			) {
+				advanceHeldGuard(session, now);
+				advanceRuntimeMelee(session, area, now, handleCombatEvent);
+				tickRuntimeNpcs(session, area, now, handleNpcEvent, {
+					world: traversalWorld,
+				});
+			}
+			const request = pendingCutsceneRef.current;
+			const sequence = request?.cutscene.cinematic;
+			const previousView = visibleCameraRigRef.current ?? cameraRig;
+			let cinematic =
+				cinematicPlaybackRef.current?.sequence.areaId === area.id
+					? cinematicPlaybackRef.current
+					: undefined;
+			if (request && sequence?.areaId === area.id) {
+				if (cinematic?.request !== request) {
+					cinematic = {
+						request,
+						sequence,
+						requestedAt: now,
+						durationMs: getCinematicDuration(sequence),
+						entry: previousView,
+						last: previousView,
+					};
+					cinematicPlaybackRef.current = cinematic;
+				}
+				if (
+					cinematic.startMs === undefined &&
+					(!sequence.cues?.some((cue) => cue.type === "actor") ||
+						now - cinematic.requestedAt >= CINEMATIC_ASSET_WAIT_MS ||
+						(!assetsLoading &&
+							![...characterAnimationControllers.values()].some(
+								(controller) => controller.getStats().loadingSourceCount > 0,
+							)))
+				)
+					cinematic.startMs = now;
+			}
+			const activeCinematic =
+				request && cinematic?.request === request ? cinematic : undefined;
+			const preview = cinematicPreview?.current;
+			if (
+				preview &&
+				!previewReady &&
+				terrainReady &&
+				(now - cinematicPreviewStartedAt.current >= CINEMATIC_ASSET_WAIT_MS ||
+					(!assetsLoading &&
+						![...characterAnimationControllers.values()].some(
+							(controller) => controller.getStats().loadingSourceCount > 0,
+						)))
+			) {
+				previewReady = true;
+				preview.onReady();
+			}
+			const elapsedMs = preview
+				? preview.timeMs
+				: activeCinematic?.startMs === undefined
+					? undefined
+					: now - activeCinematic.startMs - CINEMATIC_BLEND_MS;
+			const cueSequence = preview?.sequence ?? activeCinematic?.sequence;
+			const cues =
+				cueSequence?.cues?.length && elapsedMs !== undefined && elapsedMs >= 0
+					? sampleCinematicCues(cueSequence, elapsedMs)
+					: undefined;
+			if (activeCinematic) {
+				if (cinematicSubtitleRef.current !== cues?.subtitle) {
+					cinematicSubtitleRef.current = cues?.subtitle;
+					setCinematicSubtitle(cues?.subtitle);
+				}
+				audio.sync(cues?.audio, elapsedMs ?? 0);
+			} else if (preview) {
+				audio.sync(
+					previewReady && preview.playing ? cues?.audio : undefined,
+					preview.timeMs,
+					previewSeekRevision !== preview.seekRevision,
+				);
+				previewSeekRevision = preview.seekRevision;
+			}
 
 			// The scene owns a terrain lookup already. Reuse it for every actor
 			// and the camera instead of allocating full tile maps per frame.
@@ -2896,11 +3775,15 @@ export function ThreeRuntimePanel({
 					),
 				);
 			}
+			tickStory(session, deltaMs);
 			const visualUpdateStartedAt = performance.now();
 			updateRuntimeBowDraw(session, now, gameplayBlocked(session));
 			characterAnimationControllers
 				.get("runtime_player")
 				?.syncBowDraw(session.bowDraw?.charge);
+			characterAnimationControllers
+				.get("runtime_player")
+				?.syncSwordReady?.(session.guardSince !== undefined);
 			const chargeMeter = bowChargeRef.current;
 			if (chargeMeter) {
 				chargeMeter.hidden = !session.bowDraw;
@@ -2914,9 +3797,7 @@ export function ThreeRuntimePanel({
 					session.playerFacing,
 				);
 			const playerVisualGridPosition = getVisualGridPosition(playerVisual, now);
-			const traversal = !session.playerVehicleState.active
-				? session.traversal
-				: undefined;
+			const traversal = session.traversal;
 			const playerMoving =
 				!playerVisualGridPosition.done ||
 				!!(
@@ -2942,16 +3823,79 @@ export function ThreeRuntimePanel({
 					: undefined;
 			const playerVisualPosition =
 				grounded ?? playerVisualGridPosition.position;
+			const riddenId = session.playerVehicleState.active
+				? session.playerVehicleState.vehicleObjectInstanceId
+				: undefined;
+			const mount = riddenId ? vehicles.get(riddenId) : undefined;
+			const ridingHorse =
+				session.playerVehicleState.vehicleType === "horse" &&
+				!!mount?.mountRider;
+			let horseTurn = 0;
+			if (lastRiddenId && riddenId !== lastRiddenId) {
+				const parked = vehicles.get(lastRiddenId);
+				if (parked) {
+					setObjectBasePosition(
+						parked.group,
+						area,
+						parked.parkedObject,
+						terrainRenderMode,
+						parked.visual,
+						undefined,
+						traversalWorld.sampler,
+					);
+					characterAnimationControllers.get(lastRiddenId)?.sync({
+						defeated: false,
+						moving: false,
+					});
+				}
+			}
+			lastRiddenId = riddenId;
+			if (mount && riddenId) {
+				setObjectBasePosition(
+					mount.group,
+					area,
+					playerVisualPosition,
+					terrainRenderMode,
+					mount.visual,
+					grounded?.height,
+					traversalWorld.sampler,
+				);
+				const previousYaw = mount.group.rotation.y;
+				mount.group.rotation.y = advancePlayerYaw(
+					mount.group.rotation.y,
+					resolveThreeCharacterFacingYaw(playerVisual.facing, mount.visual),
+					deltaMs,
+					{},
+				);
+				horseTurn =
+					deltaMs > 0
+						? (mount.group.rotation.y - previousYaw) / (deltaMs / 1000)
+						: 0;
+				if (session.playerVehicleState.vehicleType === "boat") {
+					mount.group.position.y += 0.022 * Math.sin(now * 0.0025);
+				}
+				characterAnimationControllers.get(riddenId)?.sync({
+					defeated: false,
+					moving: playerMoving,
+					sprinting: traversal?.motion.sprinting,
+					movementSpeed: traversal?.motion.speed,
+				});
+			}
+			const playerMark = !mount ? cueSequence?.playerMark : undefined;
 			setObjectBasePosition(
 				playerMesh,
 				area,
-				playerVisualPosition,
+				playerMark ?? playerVisualPosition,
 				terrainRenderMode,
 				playerRenderVisual,
-				grounded?.height,
+				playerMark ? undefined : grounded?.height,
 				traversalWorld.sampler,
 			);
-			collisionDebug.visible = showCollisionRef.current;
+			if (showCollisionRef.current && !collisionDebug) {
+				collisionDebug = createTraversalDebugGroup(traversalWorld, area);
+				scene.add(collisionDebug);
+			}
+			if (collisionDebug) collisionDebug.visible = showCollisionRef.current;
 			if (grounded) {
 				host.dataset.traversal = JSON.stringify({
 					...grounded,
@@ -3001,6 +3945,16 @@ export function ThreeRuntimePanel({
 				);
 				if (yaw !== undefined) playerMesh.rotation.y = yaw;
 			} else interactionTarget = undefined;
+			const playerActor = cues?.actors.get("runtime_player")?.cue;
+			if (!mount && playerActor?.face)
+				applyCinematicFacing(
+					"runtime_player",
+					playerMesh,
+					playerActor,
+					playerRenderVisual,
+					deltaMs,
+				);
+			else cinematicActorFacing.delete("runtime_player");
 			playerVisualRef.current = settleVisualEntityState(playerVisual, now);
 
 			npcRenderGroups.forEach((group, npcId) => {
@@ -3021,31 +3975,32 @@ export function ThreeRuntimePanel({
 					traversalWorld.sampler,
 				);
 				setObjectFacing(group, npcVisual.facing, visual);
+				applyCinematicFacing(
+					npcId,
+					group,
+					cues?.actors.get(npcId)?.cue,
+					visual,
+					deltaMs,
+				);
 				npcVisualsRef.current.set(
 					npcId,
 					settleVisualEntityState(npcVisual, now),
 				);
+				const attack = session.enemyAttacks.get(npcId);
+				const defence = attack?.defence;
+				if (
+					defence &&
+					session.pendingMelee?.dueAt === defence.contactAt &&
+					now >= defence.readyAt
+				)
+					characterAnimationControllers.get(npcId)?.syncSwordReady?.(true);
+				else if (defence && !attack?.pending && !attack?.counterQueued)
+					characterAnimationControllers.get(npcId)?.syncSwordReady?.(false);
 				characterAnimationControllers.get(npcId)?.sync({
 					defeated: session.defeatedNpcIds.has(npcId),
 					moving: !npcVisualGridPosition.done,
 				});
 			});
-			if (import.meta.env.DEV)
-				host.dataset.npcs = JSON.stringify(
-					area.npcs.map((npc) => {
-						const group = npcRenderGroups.get(npc.id);
-						return {
-							id: npc.id,
-							x: npc.x,
-							y: npc.y,
-							facing: npc.facing,
-							health: session.runtimeState.npcs[npc.id]?.health,
-							position: group?.position.toArray(),
-							animation: characterAnimationControllers.get(npc.id)?.getStats()
-								.semanticState,
-						};
-					}),
-				);
 			const animationUpdateStartedAt = performance.now();
 			const playerAnimation = characterAnimationControllers
 				.get("runtime_player")
@@ -3053,15 +4008,21 @@ export function ThreeRuntimePanel({
 			// A sword in the reaching hand intersects containers. Hide only this cosmetic action.
 			weaponAttachment.sync(
 				getEquippedWeapon(session),
-				playerAnimation?.semanticState === "interact" ||
+				!!mount ||
+					playerAnimation?.semanticState === "interact" ||
 					playerAnimation?.semanticState === "pickup",
+				equippedMeleeProfile(session)?.weaponAssetId,
 			);
-			if (import.meta.env.DEV)
+			if (import.meta.env.DEV || import.meta.env.MODE === "test")
 				host.dataset.weapon = JSON.stringify({
 					...weaponAttachment.getStats(),
 					equippedWeaponId: getEquippedWeapon(session)
 						? session.equippedWeaponId
 						: undefined,
+					guard: session.guardSince,
+					attackDue: session.pendingMelee?.dueAt,
+					recoveryUntil: session.nextAttackAt,
+					openUntil: session.riposte?.until,
 					activeClip: playerAnimation?.activeClip,
 					bowPhase: playerAnimation?.bowPhase,
 					clipTime: playerAnimation?.clipTime,
@@ -3069,22 +4030,119 @@ export function ThreeRuntimePanel({
 				});
 			characterAnimationControllers.get("runtime_player")?.sync({
 				defeated: playerDefeatedRef.current || session.runtimePlayerHealth <= 0,
-				moving: playerMoving,
+				moving: !mount && playerMoving,
+				seated: !!mount?.mountRider,
 				sprinting: traversal?.motion.sprinting,
 				airborne: isPlayerAirborne(session),
 				movementPhase: traversal?.motion.phase,
 				movementSpeed: traversal?.motion.speed,
 			});
 			characterAnimationControllers.forEach((controller, id) => {
+				const actor = cues?.actors.get(id);
+				if (actor?.cue.animation) {
+					controller.setCinematicAnimation?.(
+						actor.cue.animation,
+						actor.index,
+						preview ? (preview.timeMs - actor.cue.startMs) / 1000 : undefined,
+					);
+					animatedActors.add(id);
+				} else if (animatedActors.delete(id)) {
+					controller.setCinematicAnimation?.(
+						undefined,
+						undefined,
+						preview ? 0 : undefined,
+					);
+				}
 				if (
 					id === "runtime_player" &&
+					!actor?.cue.animation &&
 					session.projectiles?.pending &&
 					isRuntimeGameplayBlocked(session, gameplayBlocked(session))
 				)
 					return;
-				controller.update(deltaMs / 1000);
+				if (boutPausedAt.current !== undefined) return;
+				if (!preview || !actor?.cue.animation)
+					controller.update(deltaMs / 1000);
 			});
+			if (import.meta.env.DEV || import.meta.env.MODE === "test")
+				host.dataset.npcs = JSON.stringify(
+					area.npcs.map((npc) => {
+						const group = npcRenderGroups.get(npc.id);
+						const animation = characterAnimationControllers
+							.get(npc.id)
+							?.getStats();
+						return {
+							id: npc.id,
+							x: npc.x,
+							y: npc.y,
+							facing: npc.facing,
+							health: session.runtimeState.npcs[npc.id]?.health,
+							position: group?.position.toArray(),
+							yaw: group?.rotation.y,
+							phase: session.enemyAttacks.get(npc.id)?.pending?.phase,
+							dueAt: session.enemyAttacks.get(npc.id)?.pending?.dueAt,
+							counter: session.enemyAttacks.get(npc.id)?.pending?.counter,
+							staggerUntil: session.enemyAttacks.get(npc.id)?.staggerUntil,
+							attachedWeapon: npcAttachments.get(npc.id)?.getStats().visible,
+							animation: animation?.semanticState,
+							clip: animation?.activeClip,
+							clipTime: animation?.clipTime,
+						};
+					}),
+				);
+			if (mount?.mountRider) {
+				playerMesh.rotation.y = seatRiderHeading(
+					mount.group.rotation.y,
+					threeVisualRotationOffsetToRadians(mount.visual),
+					threeVisualRotationOffsetToRadians(playerRenderVisual),
+				);
+				const leanAlpha = getFrameLerpAlpha(deltaMs, 12);
+				const turnLean =
+					ridingHorse && playerMoving
+						? THREE.MathUtils.clamp(-horseTurn * 0.015, -0.14, 0.14)
+						: 0;
+				const forwardLean =
+					ridingHorse && playerMoving
+						? traversal?.motion.sprinting
+							? 0.12
+							: 0.05
+						: 0;
+				riderLean += (turnLean - riderLean) * leanAlpha;
+				riderPitch += (forwardLean - riderPitch) * leanAlpha;
+				playerMesh.rotation.set(
+					riderPitch,
+					playerMesh.rotation.y,
+					riderLean,
+					"YXZ",
+				);
+				mount.mountRider(playerMesh, riderHips);
+			} else if (mount) {
+				playerMesh.position.y = mount.group.position.y + 0.35;
+			} else if (riderPitch || riderLean) {
+				riderPitch = 0;
+				riderLean = 0;
+				playerMesh.rotation.x = 0;
+				playerMesh.rotation.z = 0;
+			}
+			if (import.meta.env.DEV) {
+				if (mount && riddenId) {
+					host.dataset.vehicle = JSON.stringify({
+						id: riddenId,
+						position: mount.group.position.toArray(),
+						yaw: mount.group.rotation.y,
+						riderPosition: playerMesh.position.toArray(),
+						riderYaw: playerMesh.rotation.y,
+						riderLean,
+						riderClip: characterAnimationControllers
+							.get("runtime_player")
+							?.getStats().activeClip,
+						gaitClip: characterAnimationControllers.get(riddenId)?.getStats()
+							.activeClip,
+					});
+				} else delete host.dataset.vehicle;
+			}
 			weaponAttachment.updateGrip();
+			for (const attachment of npcAttachments.values()) attachment.updateGrip();
 			if (gameOverRef.current) session.projectiles = undefined;
 			if (session.projectiles) {
 				const body = {
@@ -3119,10 +4177,14 @@ export function ThreeRuntimePanel({
 					{ body, muzzle },
 					handleCombatEvent,
 					isRuntimeGameplayBlocked(session, gameplayBlocked(session)),
+					{ time: now, emit: handleNpcEvent },
 				);
 			}
 			arrowPresentation?.sync(session.projectiles?.arrows ?? []);
-			if (import.meta.env.DEV && arrowPresentation)
+			if (
+				(import.meta.env.DEV || import.meta.env.MODE === "test") &&
+				arrowPresentation
+			)
 				host.dataset.projectiles = JSON.stringify({
 					...arrowPresentation.getStats(),
 					active: session.projectiles?.arrows.length ?? 0,
@@ -3188,20 +4250,31 @@ export function ThreeRuntimePanel({
 					terrainRenderMode,
 					traversalWorld.sampler,
 				),
-				...(grounded ? { y: grounded.height + 0.625 } : {}),
+				...(mount
+					? { y: playerMesh.position.y + 0.625 }
+					: grounded
+						? { y: grounded.height + 0.625 }
+						: {}),
 			};
 			const bowFraming =
+				!mount &&
 				getEquippedWeapon(session)?.id === "bow" &&
 				threeCameraConfig.style === "thirdPerson";
 			const nextCameraTarget = getFollowCameraTarget(
 				cameraAnchor,
 				cameraFacingRef.current ?? session.playerFacing,
-				bowFraming
+				mount?.mountRider
 					? {
 							...threeCameraConfig,
-							lookAtHeight: Math.max(1, threeCameraConfig.lookAtHeight),
+							distance: threeCameraConfig.distance + 1.4,
+							lookAtHeight: threeCameraConfig.lookAtHeight - 0.35,
 						}
-					: threeCameraConfig,
+					: bowFraming
+						? {
+								...threeCameraConfig,
+								lookAtHeight: Math.max(1, threeCameraConfig.lookAtHeight),
+							}
+						: threeCameraConfig,
 				thirdPersonRuntimeLookRef.current,
 			);
 			if (bowFraming) {
@@ -3218,8 +4291,9 @@ export function ThreeRuntimePanel({
 					point.z += (dx / length) * 0.45;
 				}
 			}
+			let view: CameraFollowRig;
 			if (cameraModeRef.current === "inspect") {
-				applyInspectCamera();
+				view = getInspectCameraRig();
 			} else {
 				if (threeCameraConfig.style === "thirdPerson") {
 					if (!cameraFocusRef.current) cameraClearance = 1;
@@ -3309,8 +4383,68 @@ export function ThreeRuntimePanel({
 						getFrameLerpAlpha(deltaMs),
 					);
 				cameraRigRef.current = cameraRig;
-				applyCameraRig(cameraRig);
+				view = cameraRig;
 			}
+			let fov = DEFAULT_CINEMATIC_FOV;
+			if (activeCinematic && elapsedMs !== undefined) {
+				if (elapsedMs < activeCinematic.durationMs) {
+					const { sequence } = activeCinematic;
+					const sample = sampleCinematicShot(sequence, elapsedMs, true);
+					if (sample) {
+						activeCinematic.last = cinematicBlend(
+							activeCinematic.entry,
+							cinematicCameraView(sample),
+							(elapsedMs + CINEMATIC_BLEND_MS) / CINEMATIC_BLEND_MS,
+						);
+						view = activeCinematic.last;
+						fov = sample.shot.fov ?? DEFAULT_CINEMATIC_FOV;
+					}
+				} else finishCutscene(activeCinematic.request, "finished");
+			}
+			if (cinematic && cinematic.request !== pendingCutsceneRef.current) {
+				cinematic.returnMs ??= now;
+				const progress = (now - cinematic.returnMs) / CINEMATIC_BLEND_MS;
+				if (progress < 1) view = cinematicBlend(cinematic.last, view, progress);
+				else cinematicPlaybackRef.current = undefined;
+			}
+			if (preview && previewOrbit) {
+				const sample = sampleCinematicShot(
+					preview.sequence,
+					preview.timeMs,
+					true,
+				);
+				if (sample) {
+					view = cinematicCameraView(sample);
+					fov = sample.shot.fov ?? DEFAULT_CINEMATIC_FOV;
+				}
+				if (preview.orbit) {
+					if (!previewOrbit.enabled) {
+						if (preview.currentView) {
+							view = {
+								position: cinematicPointToWorld(preview.currentView.position),
+								lookAt: cinematicPointToWorld(preview.currentView.lookAt),
+							};
+						}
+						applyCameraRig(view);
+						previewOrbit.target.copy(view.lookAt);
+						previewOrbit.enabled = true;
+					}
+					previewOrbit.update();
+					view = { position: camera.position, lookAt: previewOrbit.target };
+				} else previewOrbit.enabled = false;
+				preview.currentView = {
+					position: cinematicPointToGrid(view.position),
+					lookAt: cinematicPointToGrid(view.lookAt),
+				};
+				preview.currentFov = fov;
+				if (import.meta.env.DEV)
+					host.dataset.cinematicView = JSON.stringify(preview.currentView);
+			}
+			if (camera.fov !== fov) {
+				camera.fov = fov;
+				camera.updateProjectionMatrix();
+			}
+			applyCameraRig(view);
 			if (import.meta.env.DEV)
 				host.dataset.cameraFeel = JSON.stringify({
 					mode: cameraModeRef.current,
@@ -3355,6 +4489,11 @@ export function ThreeRuntimePanel({
 				diagnostics.recordWaterUpdate(performance.now() - waterUpdateStartedAt);
 			}
 			const renderStartedAt = performance.now();
+			if (moonShadow && now - lastMoonShadowMs >= 32) {
+				moonShadow.needsUpdate = true;
+				lastMoonShadowMs = now;
+			}
+			sceneryBatches.updateLod(camera.position);
 			renderer.render(scene, camera);
 			for (const label of openedLabels) {
 				if (
@@ -3381,12 +4520,32 @@ export function ThreeRuntimePanel({
 			performance.now() - sceneBuildStartedAt,
 		);
 		diagnostics.recordRafLoopStart(rebuildReason);
-		render();
+		const cancelShaderPreparation = prepareSceneShaders(
+			renderer,
+			scene,
+			camera,
+			setShaderProgress,
+			render,
+			setMountError,
+		);
 
 		return () => {
+			live = false;
+			cancelShaderPreparation();
+			assets.cancel();
+			audio.dispose();
+			previewOrbit?.dispose();
+			if (
+				cinematicPreview?.current.getSubjectGeometry === measureSubject &&
+				cinematicPreview
+			)
+				cinematicPreview.current.getSubjectGeometry = undefined;
+			if (stopCinematicMediaRef.current === stopCinematicMedia)
+				stopCinematicMediaRef.current = null;
 			if (physicalInteractionRef.current === presentPhysicalInteraction)
 				physicalInteractionRef.current = null;
 			weaponAttachment.dispose();
+			for (const attachment of npcAttachments.values()) attachment.dispose();
 			for (const prop of propAnimations.values()) prop.controller.dispose();
 			diagnostics.recordRafLoopCancel(rebuildReason);
 			for (const label of openedLabels) label.element.remove();
@@ -3427,16 +4586,22 @@ export function ThreeRuntimePanel({
 			) {
 				characterAnimationControllersRef.current = new Map();
 			}
-			renderer.dispose();
+			renderer.renderLists?.dispose();
 			atmosphere.dispose();
+			viewportObserver?.disconnect();
 			groundPresentation.dispose();
-			for (const result of [...markerRenderResults, playerRenderResult])
+			releaseShadowCache?.();
+			sceneryBatches.dispose();
+			for (const result of [...markerRenderResults, playerRenderResult]) {
 				result.disposePresentation?.();
+				if (result.usedAsset) disposeCloneSkeletons(result.group);
+			}
 			const disposeTracker: ThreeResourceDisposeTracker = {
 				geometries: new Set(),
 				materials: new Set(),
 			};
-			disposePlaceholderObject(collisionDebug, disposeTracker);
+			if (collisionDebug)
+				disposePlaceholderObject(collisionDebug, disposeTracker);
 			renderObjects.forEach((entry) => {
 				if (entry.disposeResources) {
 					disposePlaceholderObject(entry.object, disposeTracker);
@@ -3446,26 +4611,54 @@ export function ThreeRuntimePanel({
 				host.removeChild(renderer.domElement);
 			}
 		};
-	}, [renderVersion, terrainRenderMode]);
+	}, [renderVersion, terrainRenderMode, cinematicPreview]);
 
 	const session = getSession();
 	const area = session ? getArea(session) : undefined;
-	const goldCount = inventory.gold_coin ?? 0;
+	const currencyEntries = getCurrencyHudEntries(project, inventory);
 	const activeShop =
 		session?.activeShopId && session
 			? session.project.shops.find((shop) => shop.id === session.activeShopId)
 			: undefined;
 	const runtimeThreeCamera = session?.project.camera.three;
+	const isCinematic =
+		!!pendingCutscene?.cutscene.cinematic &&
+		pendingCutscene.cutscene.cinematic.areaId === area?.id;
+	const timedSubtitles =
+		isCinematic &&
+		pendingCutscene.cutscene.cinematic?.cues?.some(
+			(cue) => cue.type === "subtitle",
+		);
+	const caption = timedSubtitles
+		? cinematicSubtitle
+		: pendingCutscene?.cutscene;
+	const captionSpeaker =
+		caption && ("type" in caption ? caption.speaker : caption.speakerName);
 
 	return (
-		<div className="three-runtime-panel">
+		<div
+			data-ground-ready={!groundPending}
+			className={`three-runtime-panel${isCinematic || cinematicPreview ? " playing-cinematic" : ""}`}
+		>
 			{missingAssets && (
-				<p role="alert">
+				<p className="three-runtime-error three-model-error" role="alert">
 					A visual asset is unavailable. Restore its project asset files or
 					reimport it through Asset Creator. Saved assignments are preserved.
+					{failedModels.current.length > 0 && (
+						<button
+							type="button"
+							onClick={() => {
+								failedModels.current.forEach(forgetFailedThreeVisualAsset);
+								setRenderVersion((version) => version + 1);
+							}}
+						>
+							Retry models
+						</button>
+					)}
 				</p>
 			)}
 			{session &&
+				!session.playerVehicleState.active &&
 				getEquippedWeapon(session)?.id === "bow" &&
 				!gameplayBlocked(session) &&
 				cameraMode === "follow" && (
@@ -3484,11 +4677,26 @@ export function ThreeRuntimePanel({
 						/>
 					</div>
 				)}
-			<div className="three-runtime-host" ref={hostRef}>
-				{mountError ? (
-					<div className="three-runtime-error">{mountError}</div>
-				) : null}
-			</div>
+			<div className="three-runtime-host" ref={hostRef} />
+			{mountError ? (
+				<div role="alert" className="three-runtime-error">
+					{mountError}{" "}
+					{session && (
+						<button
+							type="button"
+							onClick={() => setRenderVersion((version) => version + 1)}
+						>
+							Retry 3D view
+						</button>
+					)}
+				</div>
+			) : (
+				(modelProgress || shaderProgress || groundPending) && (
+					<span className="scene-loading" role="status">
+						{modelProgress || shaderProgress || "Preparing terrain…"}
+					</span>
+				)
+			)}
 			<InventoryNotifications items={project.items} notices={notices} />
 			{isInventoryOpen && (
 				<InventoryPanel
@@ -3515,121 +4723,198 @@ export function ThreeRuntimePanel({
 						{primaryPrompt}
 					</div>
 				)}
+			{contact && !boutWaiting.current && (
+				<span key={contact.at} className={`blade-contact ${contact.kind}`}>
+					{contact.label}
+				</span>
+			)}
 			<ThreePerformanceOverlay
 				diagnostics={diagnostics}
 				title="3D Runtime Perf"
 			/>
 			<div
-				className="three-runtime-hud"
+				className={`three-runtime-hud${area?.encounter ? " encounter-hud" : ""}`}
 				data-traversal-target={
 					session?.traversal
 						? JSON.stringify(session.traversal.position)
 						: undefined
 				}
 			>
-				<strong>3D Runtime Experimental</strong>
-				<span>{area?.name ?? "No area"}</span>
-				<span>
-					Pos: {session?.playerPosition.x ?? 0},{" "}
-					{session?.playerPosition.y ?? 0}
-				</span>
-				<span>
-					Health {session?.runtimePlayerHealth ?? 0}/
-					{session?.playerCombat.maxHealth ?? 0}
-				</span>
-				{session?.recentEnemy && (
-					<span>
-						{session.recentEnemy.name} {session.recentEnemy.health}/
-						{session.recentEnemy.maxHealth}
-					</span>
-				)}
-				<span>Gold: {goldCount}</span>
-				<span>{status}</span>
-				<button
-					type="button"
-					onClick={toggleInventory}
-					disabled={
-						!!session &&
-						!isInventoryOpen &&
-						isRuntimeGameplayBlocked(session, gameplayBlocked(session))
-					}
-				>
-					Inventory <kbd>I</kbd>
-				</button>
-				<div className="three-runtime-camera-controls">
-					<span>
-						Camera
-						{runtimeThreeCamera?.style === "thirdPerson"
-							? " - Third-person"
-							: " - Fixed"}
-					</span>
-					<button
-						className={cameraMode === "follow" ? "active" : ""}
-						onClick={enterFollowCameraMode}
-						type="button"
-					>
-						Follow Player
-					</button>
-					<button
-						className={cameraMode === "inspect" ? "active" : ""}
-						onClick={enterInspectCameraMode}
-						type="button"
-					>
-						Inspect
-					</button>
-					<button
-						className={terrainRenderMode === "blocky" ? "active" : ""}
-						onClick={() => setTerrainRenderMode("blocky")}
-						type="button"
-					>
-						Blocky terrain
-					</button>
-					<button
-						className={terrainRenderMode === "smooth" ? "active" : ""}
-						onClick={() => setTerrainRenderMode("smooth")}
-						type="button"
-					>
-						Smooth terrain
-					</button>
-					{cameraMode === "follow" &&
-					runtimeThreeCamera?.style === "thirdPerson" ? (
-						<button onClick={recenterThirdPersonCamera} type="button">
-							Recenter
+				{area?.encounter && session ? (
+					<EncounterHud
+						area={area}
+						session={session}
+						waiting={boutWaiting.current}
+						ready={
+							!modelProgress && !shaderProgress && !groundPending && !mountError
+						}
+						resuming={boutPausedAt.current !== undefined}
+						finished={boutFinished.current || gameOver}
+						onMenu={openBoutMenu}
+						onSelect={onSelectEncounter ?? onRestart}
+						status={status}
+						onEquip={toggleInventory}
+						onStart={startBout}
+					/>
+				) : (
+					<>
+						<strong>3D Runtime Experimental</strong>
+						<span>{area?.name ?? "No area"}</span>
+						<span>
+							Pos: {session?.playerPosition.x ?? 0},{" "}
+							{session?.playerPosition.y ?? 0}
+						</span>
+						<span>
+							Health {session?.runtimePlayerHealth ?? 0}/
+							{session?.playerCombat.maxHealth ?? 0}
+						</span>
+						{session?.recentEnemy && (
+							<span>
+								{session.recentEnemy.name} {session.recentEnemy.health}/
+								{session.recentEnemy.maxHealth}
+							</span>
+						)}
+						{currencyEntries.map((entry) => (
+							<span key={entry.id}>
+								{entry.name}: {entry.quantity}
+							</span>
+						))}
+						<span>{status}</span>
+						<button
+							type="button"
+							onClick={toggleInventory}
+							disabled={
+								!!session &&
+								!isInventoryOpen &&
+								isRuntimeGameplayBlocked(session, gameplayBlocked(session))
+							}
+						>
+							Inventory <kbd>I</kbd>
 						</button>
-					) : null}
-				</div>
-				<small>
-					WASD/arrows move. Shift sprints. Space jumps. F attacks; hold and
-					release F for Bow. E interacts.
-				</small>
-				{session?.traversal && (
-					<details>
-						<summary>Traversal debug</summary>
-						<label>
-							<input
-								type="checkbox"
-								defaultChecked={showCollisionRef.current}
-								onChange={(event) => {
-									showCollisionRef.current = event.target.checked;
-								}}
-							/>{" "}
-							Show collision
-						</label>
-					</details>
+						<div className="three-runtime-camera-controls">
+							<span>
+								Camera
+								{runtimeThreeCamera?.style === "thirdPerson"
+									? " - Third-person"
+									: " - Fixed"}
+							</span>
+							<button
+								className={cameraMode === "follow" ? "active" : ""}
+								onClick={enterFollowCameraMode}
+								type="button"
+							>
+								Follow Player
+							</button>
+							<button
+								className={cameraMode === "inspect" ? "active" : ""}
+								onClick={enterInspectCameraMode}
+								type="button"
+							>
+								Inspect
+							</button>
+							<button
+								className={terrainRenderMode === "blocky" ? "active" : ""}
+								onClick={() => setTerrainRenderMode("blocky")}
+								type="button"
+							>
+								Blocky terrain
+							</button>
+							<button
+								className={terrainRenderMode === "smooth" ? "active" : ""}
+								onClick={() => setTerrainRenderMode("smooth")}
+								type="button"
+							>
+								Smooth terrain
+							</button>
+							{cameraMode === "follow" &&
+							runtimeThreeCamera?.style === "thirdPerson" ? (
+								<button onClick={recenterThirdPersonCamera} type="button">
+									Recenter
+								</button>
+							) : null}
+						</div>
+						<small>
+							{session?.playerVehicleState.active
+								? session.playerVehicleState.vehicleType === "horse"
+									? "WASD/arrows ride. Hold Shift to canter. E dismounts."
+									: "WASD/arrows steer. Press E beside a shore or dock to disembark."
+								: "WASD/arrows move. Shift sprints. Space jumps. F attacks; hold and release F for Bow. E interacts."}
+						</small>
+						{session?.traversal && (
+							<details>
+								<summary>Traversal debug</summary>
+								<label>
+									<input
+										type="checkbox"
+										defaultChecked={showCollisionRef.current}
+										onChange={(event) => {
+											showCollisionRef.current = event.target.checked;
+										}}
+									/>{" "}
+									Show collision
+								</label>
+							</details>
+						)}
+						{cameraMode === "inspect" ? (
+							<small>
+								Inspect: Alt-drag orbits. Alt-Shift-drag pans. Wheel zooms.
+							</small>
+						) : runtimeThreeCamera?.style === "thirdPerson" &&
+							runtimeThreeCamera.allowRuntimeOrbit ? (
+							<>
+								<small>
+									Click the viewport to look. Esc releases the mouse.
+									{mouseLookActive ? " Mouse look active." : ""}
+								</small>
+								<details className="three-runtime-mouse-settings">
+									<summary>Mouse settings</summary>
+									<label>
+										Sensitivity
+										<input
+											type="range"
+											min={0.25}
+											max={2.5}
+											step={0.05}
+											value={mouseLookOptions.sensitivity}
+											onChange={(e) =>
+												updateMouseLookOptions({
+													sensitivity: e.currentTarget.valueAsNumber,
+												})
+											}
+										/>
+										<output>{mouseLookOptions.sensitivity}×</output>
+									</label>
+									<label>
+										<input
+											type="checkbox"
+											checked={mouseLookOptions.invertX}
+											onChange={(e) =>
+												updateMouseLookOptions({
+													invertX: e.currentTarget.checked,
+												})
+											}
+										/>
+										Invert horizontal look
+									</label>
+									<label>
+										<input
+											type="checkbox"
+											checked={mouseLookOptions.invertY}
+											onChange={(e) =>
+												updateMouseLookOptions({
+													invertY: e.currentTarget.checked,
+												})
+											}
+										/>
+										Invert vertical look
+									</label>
+								</details>
+							</>
+						) : null}
+					</>
 				)}
-				{cameraMode === "inspect" ? (
-					<small>
-						Inspect: Alt-drag orbits. Alt-Shift-drag pans. Wheel zooms.
-					</small>
-				) : runtimeThreeCamera?.style === "thirdPerson" &&
-					runtimeThreeCamera.allowRuntimeOrbit ? (
-					<small>
-						Third-person: click the viewport to look. Move mouse to rotate. Esc
-						releases. {mouseLookActive ? "Mouse look active." : ""}
-					</small>
-				) : null}
 			</div>
-			{flowLog.length > 0 ? (
+			{!area?.encounter && flowLog.length > 0 ? (
 				<div className="three-runtime-log">
 					<strong>Runtime log</strong>
 					{flowLog.map((entry, index) => (
@@ -3681,7 +4966,7 @@ export function ThreeRuntimePanel({
 					})}
 				</div>
 			) : null}
-			{dialogueNode && session?.dialogue ? (
+			{dialogueNode && session?.dialogue && !pendingCutscene ? (
 				<div
 					className="three-runtime-modal"
 					role="dialog"
@@ -3732,15 +5017,41 @@ export function ThreeRuntimePanel({
 				</div>
 			) : null}
 			{pendingCutscene ? (
-				<div className="three-runtime-modal">
+				<div
+					className={
+						isCinematic ? "three-runtime-cinematic" : "three-runtime-modal"
+					}
+					role="dialog"
+					aria-label={pendingCutscene.cutscene.name}
+				>
 					<strong>{pendingCutscene.cutscene.name}</strong>
-					<p>{pendingCutscene.cutscene.text}</p>
-					<button onClick={pendingCutscene.onContinue} type="button">
-						{pendingCutscene.continueLabel}
+					{isCinematic ? (
+						<p
+							className="cinematic-subtitle"
+							aria-live="polite"
+							aria-atomic="true"
+						>
+							{caption && (
+								<>
+									{captionSpeaker && (
+										<strong>
+											{captionSpeaker}
+											{" · "}
+										</strong>
+									)}
+									{caption.text}
+								</>
+							)}
+						</p>
+					) : (
+						<p>{pendingCutscene.cutscene.text}</p>
+					)}
+					<button onClick={() => finishCutscene(pendingCutscene)} type="button">
+						{isCinematic ? "Skip cinematic" : pendingCutscene.continueLabel}
 					</button>
 				</div>
 			) : null}
-			{gameOver ? (
+			{gameOver && !area?.encounter ? (
 				<div className="three-runtime-modal">
 					<strong>Play session ended</strong>
 					<button onClick={onRestart} type="button">

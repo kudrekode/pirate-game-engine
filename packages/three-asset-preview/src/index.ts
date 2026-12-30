@@ -11,6 +11,7 @@ export type ThreeCharacterAnimationState =
 	| "idle"
 	| "walk"
 	| "run"
+	| "ride"
 	| "jump"
 	| "fall"
 	| "land"
@@ -173,7 +174,7 @@ export const GOLDEN_REFERENCE_IDLE_BAKED_ASSET: ThreeVisualAssetDefinition = {
 	materialProfile: "standard",
 	name: "Golden Reference Idle (Offline Baked)",
 	tags: ["animation", "golden-reference", "idle", "offline-baked"],
-	url: "/assets/derived/humanoid-animations/golden-reference-v0/idle.glb",
+	url: "/assets/derived/humanoid-animations/golden-reference-v0/idle.clip.glb",
 };
 
 export const GOLDEN_REFERENCE_WALK_BAKED_ASSET: ThreeVisualAssetDefinition = {
@@ -184,7 +185,7 @@ export const GOLDEN_REFERENCE_WALK_BAKED_ASSET: ThreeVisualAssetDefinition = {
 	materialProfile: "standard",
 	name: "Golden Reference Walk In Place (Offline Baked)",
 	tags: ["animation", "golden-reference", "offline-baked", "walk"],
-	url: "/assets/derived/humanoid-animations/golden-reference-v0/walk-in-place.glb",
+	url: "/assets/derived/humanoid-animations/golden-reference-v0/walk-in-place.clip.glb",
 };
 
 /** Blender-compiled engineering geometry using the Golden compatibility rig. */
@@ -468,6 +469,7 @@ type CacheEntry =
 			status: "loading";
 			definition: ThreeVisualAssetDefinition;
 			listeners: Set<() => void>;
+			finish: () => void;
 	  }
 	| {
 			status: "loaded";
@@ -489,8 +491,11 @@ export type ThreeVisualAssetRequest =
 			object: THREE.Object3D;
 	  };
 const cache = new Map<string, CacheEntry>();
-let loaderFactory: LoaderFactory = async () =>
-	new (await import("three/examples/jsm/loaders/GLTFLoader.js")).GLTFLoader();
+const defaultLoader: LoaderFactory = async () =>
+	new (await import("three/examples/jsm/loaders/GLTFLoader.js")).GLTFLoader(
+		new THREE.LoadingManager(),
+	);
+let loaderFactory: LoaderFactory = defaultLoader;
 export function resolveThreeVisualAssetResourceUrl(
 	definition: Pick<ThreeVisualAssetDefinition, "resourceUrlAliases">,
 	url: string,
@@ -510,10 +515,17 @@ function start(
 	key: string,
 	onStateChange?: () => void,
 ) {
+	let timeout: ReturnType<typeof setTimeout>;
 	const entry: Extract<CacheEntry, { status: "loading" }> = {
 		definition,
 		listeners: new Set(onStateChange ? [onStateChange] : []),
 		status: "loading",
+		finish() {
+			clearTimeout(timeout);
+			const callbacks = [...entry.listeners];
+			entry.listeners.clear();
+			for (const callback of callbacks) callback();
+		},
 	};
 	cache.set(key, entry);
 	emit({
@@ -521,7 +533,23 @@ function start(
 		status: "load_start",
 		url: definition.url,
 	});
-	Promise.resolve(loaderFactory())
+	function fail(error: unknown) {
+		if (cache.get(key) !== entry) return;
+		cache.set(key, { definition, error, status: "error" });
+		emit({
+			definitionId: definition.id,
+			status: "load_failure",
+			url: definition.url,
+			message: error instanceof Error ? error.message : String(error),
+		});
+		entry.finish();
+	}
+	timeout = setTimeout(
+		() => fail(new Error(`Timed out loading ${definition.name}.`)),
+		60_000,
+	);
+	Promise.resolve()
+		.then(loaderFactory)
 		.then((loader) => {
 			if (loader.manager && definition.resourceUrlAliases)
 				loader.manager.setURLModifier((url) =>
@@ -533,33 +561,32 @@ function start(
 			const root = gltf.scene ?? gltf.scenes?.[0];
 			if (!root)
 				throw new Error(`Three visual asset "${definition.id}" has no scene.`);
-			prepareThreeVisualAssetMaterials(root, definition);
-			cache.set(key, {
-				analysis: analyzeThreeVisualAssetRoot(root, gltf.animations),
-				animations: gltf.animations ?? [],
-				definition,
-				root,
-				status: "loaded",
-			});
+			// A timed-out or evicted request can still decode after a replacement has loaded.
+			if (cache.get(key) !== entry) {
+				disposeAssetRoot(root);
+				return;
+			}
+			try {
+				prepareThreeVisualAssetMaterials(root, definition);
+				cache.set(key, {
+					analysis: analyzeThreeVisualAssetRoot(root, gltf.animations),
+					animations: gltf.animations ?? [],
+					definition,
+					root,
+					status: "loaded",
+				});
+			} catch (error) {
+				disposeAssetRoot(root);
+				throw error;
+			}
 			emit({
 				definitionId: definition.id,
 				status: "load_success",
 				url: definition.url,
 			});
+			entry.finish();
 		})
-		.catch((error) => {
-			cache.set(key, { definition, error, status: "error" });
-			emit({
-				definitionId: definition.id,
-				message: error instanceof Error ? error.message : String(error),
-				status: "load_failure",
-				url: definition.url,
-			});
-		})
-		.finally(() => {
-			for (const listener of entry.listeners) listener();
-			entry.listeners.clear();
-		});
+		.catch(fail);
 	return entry;
 }
 export function getThreeVisualAssetCloneType(
@@ -580,6 +607,24 @@ export function cloneThreeVisualAssetRoot(
 		? cloneSkeleton(root)
 		: root.clone(true);
 }
+/** Inspect a source without creating an instance or exposing the cached scene. */
+export function requestThreeVisualAssetAnalysis(
+	definition: ThreeVisualAssetDefinition,
+	onStateChange?: () => void,
+) {
+	const key = definition.id || definition.url;
+	const entry = cache.get(key) ?? start(definition, key);
+	if (entry.status === "loaded")
+		return { status: entry.status, analysis: entry.analysis };
+	if (entry.status === "loading" && onStateChange)
+		entry.listeners.add(onStateChange);
+	return { status: entry.status };
+}
+
+export function forgetFailedThreeVisualAsset(id: string) {
+	if (cache.get(id)?.status === "error") cache.delete(id);
+}
+
 export function requestThreeVisualAsset(
 	definition: ThreeVisualAssetDefinition | undefined,
 	options: { onStateChange?: () => void } = {},
@@ -672,12 +717,17 @@ export function disposeThreeVisualAssetCacheEntry(
 	const entry = cache.get(key);
 	if (!entry) return false;
 	cache.delete(key);
-	if (entry.status !== "loaded") return true;
+	if (entry.status === "loading") entry.finish();
+	if (entry.status === "loaded") disposeAssetRoot(entry.root);
+	return true;
+}
+
+function disposeAssetRoot(root: THREE.Object3D) {
 	const geometries = new Set<THREE.BufferGeometry>();
 	const materials = new Set<THREE.Material>();
 	const textures = new Set<THREE.Texture>();
 	const skeletons = new Set<THREE.Skeleton>();
-	entry.root.traverse((object) => {
+	root.traverse((object) => {
 		if (!(object instanceof THREE.Mesh)) return;
 		geometries.add(object.geometry);
 		for (const material of Array.isArray(object.material)
@@ -694,7 +744,6 @@ export function disposeThreeVisualAssetCacheEntry(
 	for (const geometry of geometries) geometry.dispose();
 	for (const texture of textures) texture.dispose();
 	for (const material of materials) material.dispose();
-	return true;
 }
 
 export function clearThreeVisualAssetCacheForTests() {
@@ -704,12 +753,7 @@ export function setThreeVisualAssetLoaderFactoryForTests(
 	factory: LoaderFactory | undefined,
 ) {
 	const previous = loaderFactory;
-	loaderFactory =
-		factory ??
-		(async () =>
-			new (
-				await import("three/examples/jsm/loaders/GLTFLoader.js")
-			).GLTFLoader());
+	loaderFactory = factory ?? defaultLoader;
 	return () => {
 		loaderFactory = previous;
 	};

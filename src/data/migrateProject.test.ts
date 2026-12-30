@@ -1,7 +1,238 @@
 import { describe, expect, it } from "vitest";
 import { migrateProject } from "./migrateProject";
+import { importProjectJson } from "./projectImport";
 
 describe("migrateProject", () => {
+	it("retains a blue-hour area and its authored fog through export and import", () => {
+		const project = migrateProject({});
+		project.areas[0].theme = {
+			atmosphere: "blue-hour",
+			fog: { near: 6, far: 98 },
+		};
+		expect(importProjectJson(JSON.stringify(project)).areas[0].theme).toEqual(
+			project.areas[0].theme,
+		);
+	});
+
+	it("round-trips area fog and keeps existing atmosphere preset defaults", () => {
+		const project = migrateProject({});
+		const [area] = project.areas;
+		area.theme = {
+			atmosphere: "moonlit",
+			fog: { enabled: false, near: 8, far: 35 },
+		};
+		const imported = importProjectJson(JSON.stringify(project));
+		expect(imported.areas[0].theme).toEqual(area.theme);
+
+		area.theme.fog = { near: 15, far: 5 };
+		expect(migrateProject(project).areas[0].theme?.fog).toEqual({
+			near: 15,
+			far: 16,
+		});
+		const malformed = JSON.stringify(project).replace(
+			'"near":15',
+			'"near":"15"',
+		);
+		expect(() => importProjectJson(malformed)).toThrow(/theme.fog.near/);
+		delete area.theme.fog;
+		expect(migrateProject(project).areas[0].theme).toEqual({
+			atmosphere: "moonlit",
+		});
+	});
+
+	it("round-trips all cinematic cue kinds and rejects invalid authored timing and media", () => {
+		const project = migrateProject({});
+		const shot = {
+			durationMs: 1200,
+			from: {
+				position: { x: 2, y: 4, z: 18 },
+				lookAt: { x: 2, y: 3, z: 6 },
+			},
+		};
+		project.cutscenes = [
+			{
+				id: "intro",
+				name: "Intro",
+				text: "Static fallback",
+				backgroundImageId: "",
+				cinematic: {
+					areaId: project.areas[0].id,
+					shots: [shot],
+					cues: [
+						{
+							type: "subtitle",
+							startMs: 10,
+							durationMs: 1000,
+							speaker: "Keeper",
+							text: "Hello.",
+						},
+						{
+							type: "actor",
+							startMs: 10,
+							durationMs: 1000,
+							actorId: "runtime_player",
+							animation: "interact",
+							face: { x: 2, z: 5 },
+						},
+						{
+							type: "audio",
+							startMs: 30,
+							durationMs: 1000,
+							url: "/voice.ogg",
+							volume: 0.75,
+							offsetMs: 40,
+						},
+					],
+				},
+			},
+		];
+		expect(importProjectJson(JSON.stringify(project)).cutscenes).toEqual(
+			project.cutscenes,
+		);
+		const cinematic = project.cutscenes[0].cinematic;
+		const invalid = (cue: unknown) =>
+			importProjectJson(
+				JSON.stringify({
+					...project,
+					cutscenes: [
+						{
+							...project.cutscenes[0],
+							cinematic: { ...cinematic, cues: [cue] },
+						},
+					],
+				}),
+			);
+		expect(() =>
+			invalid({ type: "subtitle", text: "x", durationMs: 150, startMs: -5 }),
+		).toThrow(/cues.0.startMs/);
+		expect(() =>
+			invalid({
+				type: "actor",
+				actorId: "runtime_player",
+				durationMs: 150,
+				startMs: 0,
+			}),
+		).toThrow(/animation or a point/);
+		expect(() =>
+			invalid({
+				type: "audio",
+				url: "//example.com/a",
+				durationMs: 150,
+				startMs: 0,
+			}),
+		).toThrow(/cues.0.url/);
+	});
+
+	it("keeps legacy cutscenes and round-trips a timed camera sequence", () => {
+		const legacy = {
+			id: "intro",
+			name: "Intro",
+			text: "The watch begins.",
+			backgroundImageId: "river_crossing",
+		};
+		const cinematic = {
+			areaId: "merewatch",
+			shots: [
+				{
+					durationMs: 800,
+					from: {
+						position: { x: 2, y: 4, z: 18 },
+						lookAt: { x: 2, y: 3, z: 6 },
+					},
+				},
+			],
+		};
+		const authored = { ...legacy, cinematic };
+		expect(migrateProject({ cutscenes: [legacy] }).cutscenes).toEqual([legacy]);
+		expect(migrateProject({ cutscenes: [] }).cutscenes).toEqual([]);
+		expect(
+			migrateProject(JSON.parse(JSON.stringify({ cutscenes: [authored] })))
+				.cutscenes,
+		).toEqual([authored]);
+		expect(() =>
+			migrateProject({
+				cutscenes: [
+					{
+						...authored,
+						cinematic: {
+							...cinematic,
+							shots: [{ ...cinematic.shots[0], durationMs: 0 }],
+						},
+					},
+				],
+			}),
+		).toThrow(/cinematic.shots.0.durationMs/);
+	});
+
+	it("keeps storyboard IDs, camera overrides, cast and facial extension data on import", () => {
+		const project = migrateProject({});
+		const cinematic = {
+			areaId: project.activeAreaId,
+			castIds: ["runtime_player"],
+			playerMark: { x: 3.5, y: 8 },
+			shots: [
+				{
+					id: "shot-one",
+					preset: "over-shoulder",
+					targetId: "oswin-at-the-well",
+					secondaryTargetId: "runtime_player",
+					durationMs: 2300,
+					durationMode: "manual",
+					from: {
+						position: { x: 3, y: 4, z: 2 },
+						lookAt: { x: 1, y: 1, z: 5 },
+					},
+					positionOffset: { x: 0, y: 0.25, z: 0 },
+					fov: 44,
+					ease: "linear",
+					clearance: true,
+				},
+			],
+			cues: [
+				{
+					id: "cue-one",
+					shotId: "shot-one",
+					type: "subtitle",
+					startMs: 40,
+					durationMs: 1200,
+					speakerId: "runtime_player",
+					text: "I saw it too.",
+				},
+			],
+			faceTracks: [
+				{
+					actorId: "runtime_player",
+					frames: [{ timeMs: 800, viseme: "aa", morphs: { jawOpen: 0.3 } }],
+				},
+			],
+		};
+		const cutscene = {
+			id: "intro",
+			name: "Intro",
+			text: "",
+			backgroundImageId: "",
+			cinematic,
+		};
+		expect(
+			importProjectJson(JSON.stringify({ ...project, cutscenes: [cutscene] }))
+				.cutscenes,
+		).toEqual([cutscene]);
+		expect(() =>
+			migrateProject({
+				...project,
+				cutscenes: [
+					{
+						...cutscene,
+						cinematic: {
+							...cinematic,
+							shots: [{ ...cinematic.shots[0], fov: 600 }],
+						},
+					},
+				],
+			}),
+		).toThrow(/cinematic.shots.0.fov/);
+	});
+
 	it("preserves player-facing item fields and legacy icons/categories without restoring deleted items", () => {
 		const project = migrateProject({
 			items: [
@@ -830,5 +1061,90 @@ describe("migrateProject", () => {
 				contactDamage: 10,
 			},
 		});
+		expect(project.areas[0].npcs[0].enemyBehaviour?.attacks).toBeUndefined();
+	});
+
+	it("round-trips authored enemy attack definitions and instance overrides", () => {
+		const attack = {
+			label: "a bite",
+			damage: 12,
+			rangeTiles: 2.15,
+			arcDegrees: 66,
+			windupMs: 820,
+			impactMs: 140,
+			recoveryMs: 730,
+			windupClip: "BiteWindup",
+			strikeClip: "Bite",
+		};
+		const behaviour = {
+			enabled: true,
+			detectionRadiusTiles: 6,
+			chaseRadiusTiles: 9,
+			returnToOrigin: true,
+			attacks: [attack],
+		};
+		const variant = { ...attack, windupMs: 420, damage: 6 };
+		const authored = {
+			npcs: [{ id: "drake", name: "Drake", defaultEnemyBehaviour: behaviour }],
+			areas: [
+				{
+					id: "hollow",
+					width: 3,
+					height: 3,
+					npcs: [
+						{
+							id: "ashling",
+							npcDefinitionId: "drake",
+							x: 1,
+							y: 1,
+							enemyBehaviourOverride: { ...behaviour, attacks: [variant] },
+						},
+					],
+				},
+			],
+		};
+		const project = importProjectJson(JSON.stringify(authored));
+		const roundTrip = importProjectJson(JSON.stringify(project));
+		expect(roundTrip.npcs[0].defaultEnemyBehaviour?.attacks).toEqual([attack]);
+		expect(roundTrip.areas[0].npcs[0].enemyBehaviourOverride?.attacks).toEqual([
+			variant,
+		]);
+	});
+
+	it("rejects malformed enemy attack input and bounds legacy migration", () => {
+		const definition = {
+			id: "drake",
+			name: "Drake",
+			defaultEnemyBehaviour: {
+				attacks: [
+					{ label: " ", damage: 99 },
+					{
+						label: " bite ",
+						rangeTiles: -3,
+						arcDegrees: 600,
+						windupMs: "fast",
+						windupClip: " Windup ",
+					},
+				],
+			},
+		};
+		const source = { npcs: [definition] };
+		expect(() => importProjectJson(JSON.stringify(source))).toThrow(
+			/defaultEnemyBehaviour\.attacks\.1\.windupMs/,
+		);
+		expect(
+			migrateProject(source).npcs[0].defaultEnemyBehaviour?.attacks,
+		).toEqual([
+			{
+				label: "bite",
+				damage: 10,
+				rangeTiles: 0.5,
+				arcDegrees: 360,
+				windupMs: 700,
+				impactMs: 150,
+				recoveryMs: 600,
+				windupClip: "Windup",
+			},
+		]);
 	});
 });

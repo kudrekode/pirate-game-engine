@@ -4,6 +4,7 @@ Start with the current guides before planning new features. Audits and milestone
 
 ## Current guides
 
+- [Tester preview, starter API and playable relay](TESTER_PREVIEW.md)
 - [Project overview and setup](../README.md)
 - [Roadmap](../ROADMAP.md)
 - [Agent routing and validation](../AGENTS.md)
@@ -23,6 +24,8 @@ Architecture rationale and tradeoffs.
 ## Audits
 
 Dated capability, architecture and authoring reviews. Check subsequent reports and current source before treating recommendations as outstanding work.
+
+- [First external tester preview, engineering review and verification](audits/EXTERNAL_TESTER_PREVIEW.md)
 
 - [Character Animation Capability Audit](audits/CHARACTER_ANIMATION_CAPABILITY_AUDIT.md)
 - [Dialogue graph V1: source contract audit](audits/DIALOGUE_GRAPH_SCHEMA_AUDIT.md)
@@ -71,6 +74,8 @@ Historical implementation results, acceptance evidence and known limitations.
 - [Third-Person Movement + Camera Feel V3](reports/THIRD_PERSON_MOVEMENT_CAMERA_V3_RESULT.md)
 - [Third-Person Pointer Lock Input Pass](reports/THIRD_PERSON_POINTER_LOCK_RESULT.md)
 - [Three Runtime Performance Investigation](reports/THREE_RUNTIME_PERFORMANCE_RESULT.md)
+- [Merewatch by Lamplight — playable art comparison and continuous-world benchmarks](reports/MEREWATCH_FIELD_STUDY.md)
+- [The Heron's Well — seven editable assets, playable study and matched renders](reports/MEREWATCH_ART_LIBRARY.md)
 - [Traversal & Collision Pass — Tidewatch Harbour](reports/TRAVERSAL_COLLISION_PASS_RESULT.md)
 - [Validation Optimisation Result — Phase 1](reports/VALIDATION_OPTIMISATION_RESULT.md)
 - [World Asset Library Pass — Result](reports/WORLD_ASSET_LIBRARY_PASS_RESULT.md)
