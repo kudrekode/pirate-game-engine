@@ -1,3 +1,5 @@
+import { isCinematicAudioUrl } from "../runtime/cinematicTimeline";
+import { isKnownStoryNode, storyNodeCatalogue } from "../story/storyCatalogue";
 import type {
 	AreaLink,
 	CameraConfig,
@@ -44,16 +46,24 @@ import type {
 	RuleTrigger,
 	ShopDefinition,
 	SingleCondition,
+	StoryGraph,
 	ThreePlaceholderVisualType,
 	ThreeRuntimeCameraConfig,
 	ThreeVisualConfig,
 	TileStyleConfig,
 	VariableComparisonOperator,
 } from "../types/game";
-import { THREE_PLACEHOLDER_VISUAL_TYPES } from "../types/game";
+import {
+	CINEMATIC_ACTOR_ANIMATIONS,
+	CINEMATIC_SHOT_PRESETS,
+	THREE_PLACEHOLDER_VISUAL_TYPES,
+} from "../types/game";
+import { migrateAssetCreator } from "./assetCreator";
 import { migrateCharacterAssets } from "./characterAssets";
 import { defaultProject } from "./defaultProject";
+import { migrateFoliageBrushSettings } from "./foliageBrushSettings";
 import { migrateMapEntityTransform } from "./mapEntityTransform";
+import { migrateMapSceneAppearance } from "./mapSceneAppearance";
 import { createDefaultPixelAssets } from "./mapVisuals";
 import { defaultTileStyles, tilePresets } from "./presets";
 import {
@@ -362,6 +372,7 @@ function migrateEventBlocks(
 		return [
 			{
 				id: readString(item.id, `event_${Date.now().toString(36)}`),
+				...(item.scene ? { scene: migrateMapSceneAppearance(item.scene) } : {}),
 				...(item.transform
 					? { transform: migrateMapEntityTransform(item.transform) }
 					: {}),
@@ -392,6 +403,7 @@ function migrateStructures(value: unknown): MapStructure[] {
 		return [
 			{
 				id: readString(item.id, `structure_${Date.now().toString(36)}`),
+				...(item.scene ? { scene: migrateMapSceneAppearance(item.scene) } : {}),
 				...(item.transform
 					? { transform: migrateMapEntityTransform(item.transform) }
 					: {}),
@@ -534,6 +546,7 @@ function migrateObjectInstances(
 		return [
 			{
 				id: readString(item.id, `object_${Date.now().toString(36)}`),
+				...(item.scene ? { scene: migrateMapSceneAppearance(item.scene) } : {}),
 				...(item.transform
 					? { transform: migrateMapEntityTransform(item.transform) }
 					: {}),
@@ -579,6 +592,7 @@ function migratePickups(value: unknown, areaId: string): PickupObject[] {
 		return [
 			{
 				id: readString(item.id, `pickup_${Date.now().toString(36)}`),
+				...(item.scene ? { scene: migrateMapSceneAppearance(item.scene) } : {}),
 				...(item.transform
 					? { transform: migrateMapEntityTransform(item.transform) }
 					: {}),
@@ -661,6 +675,34 @@ function migrateEnemyBehaviour(value: unknown): EnemyBehaviour | undefined {
 		return undefined;
 	}
 
+	const attacks = Array.isArray(value.attacks)
+		? value.attacks.flatMap((attack) => {
+				if (!isRecord(attack) || typeof attack.label !== "string") return [];
+				const label = attack.label.trim();
+				if (!label) return [];
+				const windupClip = readString(attack.windupClip, "").trim();
+				const strikeClip = readString(attack.strikeClip, "").trim();
+				return [
+					{
+						label,
+						damage: Math.round(readNumber(attack.damage, 10, 0, 999)),
+						rangeTiles: readNumber(attack.rangeTiles, 2, 0.5, 20),
+						arcDegrees: readNumber(attack.arcDegrees, 100, 1, 360),
+						windupMs: readNumber(attack.windupMs, 700, 100, 5000),
+						impactMs: readNumber(attack.impactMs, 150, 0, 3000),
+						recoveryMs: readNumber(attack.recoveryMs, 600, 100, 5000),
+						...(windupClip && { windupClip }),
+						...(strikeClip && { strikeClip }),
+						...(typeof attack.arrowSpeed === "number" && {
+							arrowSpeed: readNumber(attack.arrowSpeed, 10, 2, 50),
+						}),
+						...(typeof attack.unblockable === "boolean" && {
+							unblockable: attack.unblockable,
+						}),
+					},
+				];
+			})
+		: undefined;
 	return {
 		enabled: readBoolean(value.enabled, false),
 		detectionRadiusTiles: Math.round(
@@ -673,7 +715,59 @@ function migrateEnemyBehaviour(value: unknown): EnemyBehaviour | undefined {
 					contactDamage: Math.round(readNumber(value.contactDamage, 0, 0, 999)),
 				}
 			: {}),
+		...(attacks && { attacks }),
+		...(isRecord(value.body) && {
+			body: {
+				radius: readNumber(value.body.radius, 0.32, 0.15, 3),
+				height: readNumber(value.body.height, 1.7, 0.3, 6),
+			},
+		}),
+		...(value.weapon === "sword" || value.weapon === "bow"
+			? { weapon: value.weapon }
+			: {}),
+		...(typeof value.keepDistanceTiles === "number" && {
+			keepDistanceTiles: readNumber(value.keepDistanceTiles, 0, 0, 20),
+		}),
+		...(typeof value.staggerMs === "number" && {
+			staggerMs: readNumber(value.staggerMs, 0, 0, 3000),
+		}),
+		...(typeof value.weaponAssetId === "string" &&
+			value.weaponAssetId.trim() && {
+				weaponAssetId: value.weaponAssetId.trim(),
+			}),
+		...(isRecord(value.swordTactics) && {
+			swordTactics: {
+				parryAfter: Math.round(
+					readNumber(value.swordTactics.parryAfter, 2, 1, 8),
+				),
+				reactionMs: readNumber(value.swordTactics.reactionMs, 100, 0, 800),
+				counterWindupMs: readNumber(
+					value.swordTactics.counterWindupMs,
+					300,
+					120,
+					1000,
+				),
+			},
+		}),
+		...(typeof value.guardWindup === "boolean" && {
+			guardWindup: value.guardWindup,
+		}),
 	};
+}
+
+function migrateEnemyBehaviourOverride(
+	value: unknown,
+): Partial<EnemyBehaviour> | undefined {
+	if (!isRecord(value)) return undefined;
+	const normalized = migrateEnemyBehaviour(value);
+	return (
+		normalized &&
+		Object.fromEntries(
+			Object.entries(normalized).filter(([key]) =>
+				Object.getOwnPropertyDescriptor(value, key),
+			),
+		)
+	);
 }
 
 function definitionHasNpcDefaults(definition?: NPCDefinition): boolean {
@@ -746,7 +840,7 @@ function migrateNpcInstances(
 				movementMode: "stationary",
 				movementSpeed: 1,
 			};
-		const explicitEnemyOverride = migrateEnemyBehaviour(
+		const explicitEnemyOverride = migrateEnemyBehaviourOverride(
 			item.enemyBehaviourOverride,
 		);
 		const legacyEnemyOverride = !hasDefinitionDefaults
@@ -755,8 +849,8 @@ function migrateNpcInstances(
 		const enemyBehaviourOverride = explicitEnemyOverride ?? legacyEnemyOverride;
 		const enemyBehaviour =
 			migrateEnemyBehaviour(item.enemyBehaviour) ??
-			enemyBehaviourOverride ??
-			definition?.defaultEnemyBehaviour;
+			definition?.defaultEnemyBehaviour ??
+			migrateEnemyBehaviour(item.enemyBehaviourOverride);
 		const interactionOverride =
 			migrateInteraction(item.interactionOverride, "on_interact") ??
 			(!hasDefinitionDefaults
@@ -770,6 +864,7 @@ function migrateNpcInstances(
 		return [
 			{
 				id: readString(item.id, `npc_instance_${Date.now().toString(36)}`),
+				...(item.scene ? { scene: migrateMapSceneAppearance(item.scene) } : {}),
 				...(item.transform
 					? { transform: migrateMapEntityTransform(item.transform) }
 					: {}),
@@ -821,6 +916,39 @@ function migrateArea(
 		fallback.terrainTiles,
 	);
 	const terrainHeights = migrateTerrainHeights(source.terrainHeights);
+	const inputTheme = isRecord(source.theme) ? source.theme : fallback.theme;
+	const theme = inputTheme ? { ...inputTheme } : undefined;
+	if (
+		theme?.atmosphere !== undefined &&
+		!["clear-day", "golden-hour", "overcast", "moonlit", "blue-hour"].includes(
+			String(theme.atmosphere),
+		)
+	) {
+		delete theme.atmosphere;
+	}
+	if (theme) {
+		const fog = theme.fog;
+		delete theme.fog;
+		if (isRecord(fog)) {
+			const enabled =
+				typeof fog.enabled === "boolean" ? fog.enabled : undefined;
+			const near =
+				typeof fog.near === "number" && Number.isFinite(fog.near)
+					? readNumber(fog.near, 0, 0, 499)
+					: undefined;
+			const far =
+				typeof fog.far === "number" && Number.isFinite(fog.far)
+					? readNumber(fog.far, 1, (near ?? 0) + 1, 500)
+					: undefined;
+			if (enabled !== undefined || near !== undefined || far !== undefined) {
+				theme.fog = {
+					...(enabled !== undefined ? { enabled } : {}),
+					...(near !== undefined ? { near } : {}),
+					...(far !== undefined ? { far } : {}),
+				};
+			}
+		}
+	}
 
 	return {
 		id,
@@ -829,6 +957,12 @@ function migrateArea(
 			index === 0 ? "Main Area" : `Area ${index + 1}`,
 		),
 		kind: readAreaKind(source.kind, fallback.kind),
+		...(isRecord(source.encounter) && {
+			encounter: {
+				briefing: readString(source.encounter.briefing, ""),
+				weaponItemId: readString(source.encounter.weaponItemId, ""),
+			},
+		}),
 		width,
 		height,
 		tileSize: Math.round(
@@ -842,7 +976,7 @@ function migrateArea(
 		pickups: migratePickups(source.pickups, id),
 		npcs: migrateNpcInstances(source.npcs, id, definitionsById),
 		eventBlocks: migrateEventBlocks(source.eventBlocks, fallback.eventBlocks),
-		theme: isRecord(source.theme) ? { ...source.theme } : fallback.theme,
+		theme,
 	};
 }
 
@@ -1268,6 +1402,26 @@ function migrateItems(value: unknown): ItemDefinition[] {
 				...(item.weapon === "sword" || item.weapon === "bow"
 					? { weapon: item.weapon }
 					: {}),
+				...(item.weapon === "sword" &&
+					isRecord(item.melee) && {
+						melee: {
+							...(typeof item.melee.weaponAssetId === "string" &&
+								item.melee.weaponAssetId.trim() && {
+									weaponAssetId: item.melee.weaponAssetId.trim(),
+								}),
+							damage: readNumber(item.melee.damage, 35, 1, 999),
+							reachTiles: readNumber(item.melee.reachTiles, 1.8, 0.5, 6),
+							impactMs: readNumber(item.melee.impactMs, 200, 30, 2000),
+							cooldownMs: Math.max(
+								readNumber(item.melee.impactMs, 200, 30, 2000),
+								readNumber(item.melee.cooldownMs, 700, 100, 5000),
+							),
+							...(typeof item.melee.activeMs === "number" && {
+								activeMs: readNumber(item.melee.activeMs, 0, 0, 180),
+							}),
+							parryMs: readNumber(item.melee.parryMs, 180, 0, 500),
+						},
+					}),
 				...(iconId ? { iconId } : {}),
 				stackable,
 				...(maxStack ? { maxStack } : {}),
@@ -1821,10 +1975,12 @@ function readStateValue(
 		: fallback;
 }
 
-function migrateRuleTrigger(value: unknown): RuleTrigger {
+function migrateRuleTrigger(value: unknown, path: string): RuleTrigger {
 	if (!isRecord(value)) {
-		return { type: "on_game_start" };
+		throw new Error(`${path}: Expected a rule trigger object.`);
 	}
+
+	if (value.type === "on_game_start") return { type: "on_game_start" };
 
 	if (value.type === "on_interact" || value.type === "on_touch") {
 		return { type: value.type, targetId: readString(value.targetId, "") };
@@ -1841,7 +1997,9 @@ function migrateRuleTrigger(value: unknown): RuleTrigger {
 		};
 	}
 
-	return { type: "on_game_start" };
+	throw new Error(
+		`${path}.type: Unsupported rule trigger ${JSON.stringify(value.type) ?? "(missing)"}.`,
+	);
 }
 
 function migrateSingleCondition(
@@ -2085,7 +2243,7 @@ function migrateRules(value: unknown): GameRule[] {
 				enabled: readBoolean(rule.enabled, true),
 				...(rule.runPolicy === "once" ? { runPolicy: "once" as const } : {}),
 				...(groupId ? { groupId } : {}),
-				trigger: migrateRuleTrigger(rule.trigger),
+				trigger: migrateRuleTrigger(rule.trigger, `rules.${index}.trigger`),
 				...(conditionTree ? { conditionTree } : {}),
 				actions: migrateActions(rule.actions),
 				elseActions: migrateActions(rule.elseActions),
@@ -2118,9 +2276,303 @@ function migrateRuleGroups(value: unknown): RuleGroup[] {
 	});
 }
 
+function migrateCutscenes(value: unknown): Cutscene[] {
+	if (value === undefined) return cloneProject(defaultProject).cutscenes;
+	if (!Array.isArray(value)) throw new Error("cutscenes: Expected an array.");
+	return value.map((cutscene: unknown, index) => {
+		const path = `cutscenes.${index}`;
+		if (!isRecord(cutscene)) throw new Error(`${path}: Expected an object.`);
+		for (const field of ["id", "name", "backgroundImageId", "text"]) {
+			if (typeof cutscene[field] !== "string")
+				throw new Error(`${path}.${field}: Expected a string.`);
+		}
+		for (const field of ["portraitImageId", "speakerName"]) {
+			if (cutscene[field] !== undefined && typeof cutscene[field] !== "string")
+				throw new Error(`${path}.${field}: Expected a string.`);
+		}
+		if (cutscene.cinematic !== undefined)
+			validateCinematic(cutscene.cinematic, `${path}.cinematic`);
+		return cutscene as Cutscene;
+	});
+}
+
+function validateCinematic(value: unknown, path: string): void {
+	if (
+		!isRecord(value) ||
+		typeof value.areaId !== "string" ||
+		!value.areaId.trim()
+	)
+		throw new Error(`${path}.areaId: Expected an area ID.`);
+	if (!Array.isArray(value.shots) || !value.shots.length)
+		throw new Error(`${path}.shots: Expected at least one camera shot.`);
+	if (
+		value.castIds !== undefined &&
+		(!Array.isArray(value.castIds) ||
+			value.castIds.some((id) => typeof id !== "string" || !id.trim()))
+	)
+		throw new Error(`${path}.castIds: Expected a list of actor IDs.`);
+	if (
+		value.playerMark !== undefined &&
+		(!isRecord(value.playerMark) ||
+			!Number.isFinite(value.playerMark.x) ||
+			!Number.isFinite(value.playerMark.y))
+	)
+		throw new Error(`${path}.playerMark: Expected finite map coordinates.`);
+	validateCinematicFaceTracks(value.faceTracks, `${path}.faceTracks`);
+	const shotIds = new Set<string>();
+	for (const [index, shot] of value.shots.entries()) {
+		const shotPath = `${path}.shots.${index}`;
+		if (
+			!isRecord(shot) ||
+			typeof shot.durationMs !== "number" ||
+			!Number.isFinite(shot.durationMs) ||
+			shot.durationMs <= 0
+		)
+			throw new Error(`${shotPath}.durationMs: Expected a positive duration.`);
+		validateCinematicIds(
+			shot,
+			["id", "targetId", "secondaryTargetId"],
+			shotPath,
+		);
+		if (typeof shot.id === "string") {
+			if (shotIds.has(shot.id))
+				throw new Error(`${shotPath}.id: Duplicate shot ID.`);
+			shotIds.add(shot.id);
+		}
+		if (
+			shot.preset !== undefined &&
+			!CINEMATIC_SHOT_PRESETS.some((preset) => preset === shot.preset)
+		)
+			throw new Error(`${shotPath}.preset: Unsupported camera preset.`);
+		if (
+			shot.durationMode !== undefined &&
+			shot.durationMode !== "auto" &&
+			shot.durationMode !== "manual"
+		)
+			throw new Error(`${shotPath}.durationMode: Expected auto or manual.`);
+		if (
+			shot.ease !== undefined &&
+			shot.ease !== "smooth" &&
+			shot.ease !== "linear"
+		)
+			throw new Error(`${shotPath}.ease: Expected smooth or linear.`);
+		if (shot.clearance !== undefined && typeof shot.clearance !== "boolean")
+			throw new Error(`${shotPath}.clearance: Expected a boolean.`);
+		if (
+			shot.fov !== undefined &&
+			(typeof shot.fov !== "number" ||
+				!Number.isFinite(shot.fov) ||
+				shot.fov < 15 ||
+				shot.fov > 110)
+		)
+			throw new Error(`${shotPath}.fov: Expected 15–110 degrees.`);
+		const validateVector = (vector: unknown, vectorPath: string) => {
+			if (
+				!isRecord(vector) ||
+				!["x", "y", "z"].every((axis) => Number.isFinite(vector[axis]))
+			)
+				throw new Error(
+					`${vectorPath}: Expected finite x, y and z coordinates.`,
+				);
+		};
+		const validateCamera = (camera: unknown, cameraPath: string) => {
+			if (!isRecord(camera))
+				throw new Error(`${cameraPath}: Expected a camera pose.`);
+			for (const point of ["position", "lookAt"])
+				validateVector(camera[point], `${cameraPath}.${point}`);
+		};
+		validateCamera(shot.from, `${shotPath}.from`);
+		if (shot.to !== undefined) validateCamera(shot.to, `${shotPath}.to`);
+		if (shot.positionOffset !== undefined)
+			validateVector(shot.positionOffset, `${shotPath}.positionOffset`);
+		if (shot.lookAtOffset !== undefined)
+			validateVector(shot.lookAtOffset, `${shotPath}.lookAtOffset`);
+		if (shot.trackingOrigin !== undefined)
+			validateVector(shot.trackingOrigin, `${shotPath}.trackingOrigin`);
+	}
+	if (value.cues === undefined) return;
+	if (!Array.isArray(value.cues))
+		throw new Error(`${path}.cues: Expected an array.`);
+	for (const [index, cue] of value.cues.entries()) {
+		const cuePath = `${path}.cues.${index}`;
+		if (!isRecord(cue)) throw new Error(`${cuePath}: Expected a cue.`);
+		validateCinematicIds(cue, ["id", "shotId"], cuePath);
+		if (
+			typeof cue.startMs !== "number" ||
+			!Number.isFinite(cue.startMs) ||
+			cue.startMs < 0
+		)
+			throw new Error(`${cuePath}.startMs: Expected a nonnegative start time.`);
+		if (
+			typeof cue.durationMs !== "number" ||
+			cue.durationMs <= 0 ||
+			!Number.isFinite(cue.startMs + cue.durationMs)
+		)
+			throw new Error(`${cuePath}.durationMs: Expected a positive duration.`);
+		validateCinematicCue(cue, cuePath);
+	}
+}
+
+function validateCinematicIds(
+	record: Record<string, unknown>,
+	fields: string[],
+	path: string,
+) {
+	for (const field of fields) {
+		const id = record[field];
+		if (id !== undefined && (typeof id !== "string" || !id.trim()))
+			throw new Error(`${path}.${field}: Expected an ID.`);
+	}
+}
+
+function validateCinematicFaceTracks(value: unknown, path: string) {
+	if (value === undefined) return;
+	if (!Array.isArray(value)) throw new Error(`${path}: Expected an array.`);
+	for (const track of value) {
+		if (
+			!isRecord(track) ||
+			typeof track.actorId !== "string" ||
+			!track.actorId.trim() ||
+			!Array.isArray(track.frames)
+		)
+			throw new Error(`${path}: Expected an actor ID and facial frames.`);
+		for (const frame of track.frames) {
+			if (
+				!isRecord(frame) ||
+				typeof frame.timeMs !== "number" ||
+				!Number.isFinite(frame.timeMs) ||
+				frame.timeMs < 0 ||
+				(frame.viseme !== undefined && typeof frame.viseme !== "string") ||
+				(frame.morphs !== undefined &&
+					(!isRecord(frame.morphs) ||
+						Object.values(frame.morphs).some(
+							(weight) =>
+								typeof weight !== "number" || !Number.isFinite(weight),
+						)))
+			)
+				throw new Error(`${path}: Expected a valid timed facial frame.`);
+		}
+	}
+}
+
+function validateCinematicCue(
+	cue: Record<string, unknown>,
+	path: string,
+): void {
+	switch (cue.type) {
+		case "subtitle":
+			validateCinematicIds(cue, ["speakerId"], path);
+			if (typeof cue.text !== "string" || !cue.text.trim())
+				throw new Error(`${path}.text: Expected subtitle text.`);
+			if (cue.speaker !== undefined && typeof cue.speaker !== "string")
+				throw new Error(`${path}.speaker: Expected a speaker name.`);
+			return;
+		case "actor":
+			if (typeof cue.actorId !== "string" || !cue.actorId.trim())
+				throw new Error(`${path}.actorId: Expected an actor ID.`);
+			if (
+				cue.animation !== undefined &&
+				!CINEMATIC_ACTOR_ANIMATIONS.some((value) => value === cue.animation)
+			)
+				throw new Error(`${path}.animation: Unsupported animation.`);
+			if (
+				cue.face !== undefined &&
+				(!isRecord(cue.face) ||
+					!Number.isFinite(cue.face.x) ||
+					!Number.isFinite(cue.face.z))
+			)
+				throw new Error(`${path}.face: Expected finite x and z coordinates.`);
+			if (cue.animation === undefined && cue.face === undefined)
+				throw new Error(`${path}: Choose an animation or a point to face.`);
+			return;
+		case "audio":
+			if (typeof cue.url !== "string" || !isCinematicAudioUrl(cue.url))
+				throw new Error(
+					`${path}.url: Expected an audio file, root-relative path or HTTPS URL.`,
+				);
+			if (cue.sourceName !== undefined && typeof cue.sourceName !== "string")
+				throw new Error(`${path}.sourceName: Expected a filename.`);
+			if (
+				cue.volume !== undefined &&
+				(typeof cue.volume !== "number" ||
+					!Number.isFinite(cue.volume) ||
+					cue.volume < 0 ||
+					cue.volume > 1)
+			)
+				throw new Error(`${path}.volume: Expected a value from 0 to 1.`);
+			for (const field of ["offsetMs", "fadeInMs", "fadeOutMs"]) {
+				const duration = cue[field];
+				if (
+					duration !== undefined &&
+					(typeof duration !== "number" ||
+						!Number.isFinite(duration) ||
+						duration < 0)
+				)
+					throw new Error(`${path}.${field}: Expected a nonnegative duration.`);
+			}
+			return;
+		default:
+			throw new Error(`${path}.type: Expected subtitle, actor or audio.`);
+	}
+}
+
+function migrateStoryGraphs(value: unknown): StoryGraph[] {
+	const fail = (path: string): never => {
+		throw new Error(`Invalid story graph data at ${path}.`);
+	};
+	if (!Array.isArray(value)) return fail("storyGraphs");
+	return value.map((graph, index) => {
+		const path = `storyGraphs[${index}]`;
+		if (
+			!isRecord(graph) ||
+			typeof graph.id !== "string" ||
+			typeof graph.name !== "string" ||
+			!["opening", "quest", "event"].some((kind) => kind === graph.kind) ||
+			!Array.isArray(graph.nodes) ||
+			!Array.isArray(graph.edges)
+		)
+			return fail(path);
+		const nodes = graph.nodes.map((node: unknown, index: number) => {
+			if (
+				!isRecord(node) ||
+				!isKnownStoryNode(node.type) ||
+				typeof node.id !== "string" ||
+				typeof node.x !== "number" ||
+				!Number.isFinite(node.x) ||
+				typeof node.y !== "number" ||
+				!Number.isFinite(node.y) ||
+				(node.title !== undefined && typeof node.title !== "string") ||
+				!isRecord(node.data)
+			)
+				return fail(`${path}.nodes[${index}]`);
+			const defaults = storyNodeCatalogue[node.type].defaults;
+			return { ...node, data: { ...defaults, ...node.data } };
+		});
+		const edges = graph.edges.map((edge: unknown, index: number) => {
+			if (
+				!isRecord(edge) ||
+				typeof edge.id !== "string" ||
+				typeof edge.from !== "string" ||
+				typeof edge.to !== "string" ||
+				typeof edge.port !== "string"
+			)
+				return fail(`${path}.edges[${index}]`);
+			return edge;
+		});
+		return {
+			id: graph.id,
+			name: graph.name,
+			kind: graph.kind,
+			nodes,
+			edges,
+		} as StoryGraph;
+	});
+}
+
 export function migrateProject(value: unknown): GameProject {
 	const source = isRecord(value) ? value : {};
 	const metadataSource = isRecord(source.metadata) ? source.metadata : {};
+	const foliageBrush = migrateFoliageBrushSettings(source.foliageBrush);
 	const npcs = migrateNpcDefinitions(source.npcs);
 	const areas = migrateAreas(source, npcs);
 	const fallbackActiveAreaId = areas[0]?.id ?? "area_main";
@@ -2141,17 +2593,22 @@ export function migrateProject(value: unknown): GameProject {
 			),
 		},
 		areas,
+		...(source.storyGraphs !== undefined
+			? { storyGraphs: migrateStoryGraphs(source.storyGraphs) }
+			: {}),
 		...(source.characterAssets !== undefined
 			? { characterAssets: migrateCharacterAssets(source.characterAssets) }
 			: {}),
+		...(source.assetCreator !== undefined
+			? { assetCreator: migrateAssetCreator(source.assetCreator) }
+			: {}),
+		...(foliageBrush ? { foliageBrush } : {}),
 		activeAreaId,
 		camera: migrateCamera(source.camera),
 		tileStyles: migrateTileStyles(source.tileStyles),
 		pixelAssets: migratePixelAssets(source.pixelAssets),
 		player: migratePlayer(source.player),
-		cutscenes: Array.isArray(source.cutscenes)
-			? (source.cutscenes as Cutscene[])
-			: cloneProject(defaultProject).cutscenes,
+		cutscenes: migrateCutscenes(source.cutscenes),
 		dialogues: migrateDialogues(source.dialogues),
 		progression: migrateProgression(source.progression, activeAreaId),
 		gameState: migrateGameState(source.gameState),

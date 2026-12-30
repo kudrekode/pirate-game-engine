@@ -3,10 +3,9 @@ import {
 	createTerrainSurfaceSampler,
 	type TerrainSurfaceMode,
 } from "../data/terrainSurface";
-import {
-	type TraversalBox,
-	type TraversalSurface,
-	WORLD_ASSET_TRAVERSAL,
+import type {
+	TraversalBox,
+	TraversalSurface,
 } from "../data/worldAssetTraversal";
 import type {
 	GameArea,
@@ -14,7 +13,9 @@ import type {
 	MapEntityTransform,
 	ThreeVisualConfig,
 } from "../types/game";
-import { resolveMovementAt } from "./movement";
+import { blocksMapEntity, getTraversalAssetProfile } from "./mapCollision";
+import { type MovementResolveOptions, resolveMovementAt } from "./movement";
+import { resolveNPCInstance } from "./npcResolver";
 
 // Below knee height for the 1.82 m authored human. Also admits the harbour's
 // 36 cm transition where the stair landing meets the sloping shoreline.
@@ -22,6 +23,8 @@ export const MAX_STEP_HEIGHT = 0.4;
 export const MAX_STEP_DOWN = 0.4;
 export const PLAYER_HALF_WIDTH = 0.18;
 export const PLAYER_BODY_HEIGHT = 1.75;
+// Seated riders and small craft need more clearance than an on-foot character.
+const VEHICLE_HALF_WIDTH = 0.42;
 const EPS = 0.001;
 type Vec = [number, number, number];
 export type TraversalPosition = { x: number; y: number; height: number };
@@ -222,17 +225,15 @@ export function floorHeightAt(
 export function intersectsTraversalSolid(
 	solid: TraversalSolid,
 	position: TraversalPosition,
+	halfWidth = PLAYER_HALF_WIDTH,
+	bodyHeight = PLAYER_BODY_HEIGHT,
 ): boolean {
 	const center: Vec = [
 		position.x,
-		position.height + PLAYER_BODY_HEIGHT / 2 + EPS,
+		position.height + bodyHeight / 2 + EPS,
 		position.y,
 	];
-	const half: Vec = [
-		PLAYER_HALF_WIDTH,
-		PLAYER_BODY_HEIGHT / 2 - EPS,
-		PLAYER_HALF_WIDTH,
-	];
+	const half: Vec = [halfWidth, bodyHeight / 2 - EPS, halfWidth];
 	const delta = sub(center, solid.center);
 	// Separating-axis test for the upright player box against a transformed box.
 	for (const axis of [
@@ -260,6 +261,14 @@ export function createTraversalWorld(
 	const sampler = createTerrainSurfaceSampler(area);
 	const solids: TraversalSolid[] = [],
 		floors: TraversalFloor[] = [];
+	const actorBodies = new Map<string, { radius: number; height: number }>();
+	for (const npc of area.npcs) {
+		const body = resolveNPCInstance(
+			project.npcs.find((d) => d.id === npc.npcDefinitionId),
+			npc,
+		).enemyBehaviour?.body;
+		if (body) actorBodies.set(npc.id, body);
+	}
 	const profiledObjects = new Set<string>();
 	const labels = new Map<string, string>();
 	for (const object of area.objects) {
@@ -267,11 +276,12 @@ export function createTraversalWorld(
 			(d) => d.id === object.objectDefinitionId,
 		);
 		const visual = { ...definition?.threeVisual, ...object.threeVisual };
-		const profile =
-			visual.mode === "asset" && visual.assetId
-				? WORLD_ASSET_TRAVERSAL[visual.assetId]
-				: undefined;
-		if (!profile) continue;
+		const collision = object.scene?.collision;
+		if (collision === "none" || collision === "trigger") continue;
+		const asset = getTraversalAssetProfile(project, visual, !!collision);
+		const profile = asset?.profile;
+		if (collision === "walkable-floor" && !profile?.surfaces?.length) continue;
+		if (!profile && collision !== "solid") continue;
 		profiledObjects.add(object.id);
 		labels.set(
 			object.id,
@@ -279,6 +289,17 @@ export function createTraversalWorld(
 		);
 		const width = object.widthTiles ?? definition?.widthTiles ?? 1;
 		const depth = object.heightTiles ?? definition?.heightTiles ?? 1;
+		const solidVolumes: TraversalBox[] =
+			profile?.solids ??
+			(profile
+				? []
+				: [
+						{
+							min: [-width / 2, 0, -depth / 2],
+							max: [width / 2, 2, depth / 2],
+						},
+					]);
+		const surfaces = profile?.surfaces ?? [];
 		let base = sampler.sampleSurfaceY(object, mode);
 		for (let y = object.y; y < object.y + depth; y++)
 			for (let x = object.x; x < object.x + width; x++)
@@ -290,18 +311,23 @@ export function createTraversalWorld(
 				object.y + (depth - 1) / 2,
 			],
 			object.transform,
-			visual,
+			asset?.variant
+				? { ...visual, scale: visual.scale ?? asset.variant.scale }
+				: visual,
 		);
 		solids.push(
-			...(profile.solids ?? []).map((b) =>
-				transformTraversalBox(object.id, frame, b),
-			),
+			...solidVolumes.map((b) => transformTraversalBox(object.id, frame, b)),
 		);
-		floors.push(
-			...(profile.surfaces ?? []).map((f) =>
-				transformFloor(object.id, frame, f),
-			),
-		);
+		for (const surface of surfaces) {
+			if (collision === "solid") {
+				solids.push(
+					transformTraversalBox(object.id, frame, {
+						min: [surface.x[0], 0, surface.z[0]],
+						max: [surface.x[1], Math.max(0.08, ...surface.y), surface.z[1]],
+					}),
+				);
+			} else floors.push(transformFloor(object.id, frame, surface));
+		}
 	}
 	// A floor rotated upright is a barrier, not an invisible non-walkable plane.
 	for (const floor of floors) {
@@ -328,19 +354,19 @@ export function createTraversalWorld(
 	const add = (candidate: Candidate, points: Vec[]) => {
 		const minX = Math.max(
 			-1,
-			Math.floor(Math.min(...points.map((p) => p[0])) - PLAYER_HALF_WIDTH),
+			Math.floor(Math.min(...points.map((p) => p[0])) - VEHICLE_HALF_WIDTH),
 		);
 		const maxX = Math.min(
 			area.width,
-			Math.floor(Math.max(...points.map((p) => p[0])) + PLAYER_HALF_WIDTH),
+			Math.floor(Math.max(...points.map((p) => p[0])) + VEHICLE_HALF_WIDTH),
 		);
 		const minZ = Math.max(
 			-1,
-			Math.floor(Math.min(...points.map((p) => p[2])) - PLAYER_HALF_WIDTH),
+			Math.floor(Math.min(...points.map((p) => p[2])) - VEHICLE_HALF_WIDTH),
 		);
 		const maxZ = Math.min(
 			area.height,
-			Math.floor(Math.max(...points.map((p) => p[2])) + PLAYER_HALF_WIDTH),
+			Math.floor(Math.max(...points.map((p) => p[2])) + VEHICLE_HALF_WIDTH),
 		);
 		for (let x = minX; x <= maxX; x++)
 			for (let z = minZ; z <= maxZ; z++) {
@@ -376,6 +402,7 @@ export function createTraversalWorld(
 		solids,
 		floors,
 		profiledObjects,
+		actorBodies,
 		labels,
 		// Retain the sampler and all surviving descriptors when a prop is collected.
 		removeObject: (id: string) => {
@@ -402,18 +429,34 @@ export function resolveTraversalFloor(
 	point: { x: number; y: number },
 	previousHeight: number,
 	maxRise = MAX_STEP_HEIGHT,
+	activeVehicle?: MovementResolveOptions["activeVehicle"],
 ) {
 	const x = Math.round(point.x),
 		y = Math.round(point.y);
 	const cell = world.sampler.getTile(x, y);
 	const candidates: { height: number; surface?: string }[] = [];
 	const terrainMove = resolveMovementAt(area, x, y, project.player, {
+		terrainAt: world.sampler.getMovementTile,
 		ignoredObjectIds: world.profiledObjects,
+		activeVehicle,
 	});
+	// A vessel follows the waterline or its authored navigable overlay. Decks
+	// are barriers while sailing and become supporting floors on dismount.
+	if (activeVehicle?.vehicleType === "boat")
+		return terrainMove.canMove
+			? {
+					height: world.sampler.sampleSurfaceY(point, world.mode),
+					surface: undefined,
+				}
+			: undefined;
 	if (cell && !isTerrainWaterTileId(cell.tileId) && terrainMove.canMove)
 		candidates.push({ height: sampleTraversalTerrain(world, point) });
 	for (const candidate of world.candidates(point.x, point.y)) {
-		if (!candidate.floor) continue;
+		if (
+			!candidate.floor ||
+			candidate.floor.id === activeVehicle?.vehicleObjectInstanceId
+		)
+			continue;
 		const height = floorHeightAt(candidate.floor, point.x, point.y);
 		if (height !== undefined)
 			candidates.push({ height, surface: candidate.floor.id });
@@ -452,14 +495,31 @@ function checkPosition(
 	point: { x: number; y: number },
 	height: number,
 	airborneHeight?: number,
+	activeVehicle?: MovementResolveOptions["activeVehicle"],
 ): { position?: TraversalPosition; reason?: string } {
+	const halfWidth = activeVehicle ? VEHICLE_HALF_WIDTH : PLAYER_HALF_WIDTH;
 	if (
-		point.x < -0.5 + PLAYER_HALF_WIDTH ||
-		point.y < -0.5 + PLAYER_HALF_WIDTH ||
-		point.x > area.width - 0.5 - PLAYER_HALF_WIDTH ||
-		point.y > area.height - 0.5 - PLAYER_HALF_WIDTH
+		point.x < -0.5 + halfWidth ||
+		point.y < -0.5 + halfWidth ||
+		point.x > area.width - 0.5 - halfWidth ||
+		point.y > area.height - 0.5 - halfWidth
 	)
 		return { reason: "Out of bounds." };
+	if (
+		world.actorBodies.size &&
+		area.npcs.some((npc) => {
+			const body = world.actorBodies.get(npc.id);
+			return (
+				body &&
+				blocksMapEntity(npc, npc.blocksMovement) &&
+				Math.hypot(point.x - npc.x, point.y - npc.y) <
+					halfWidth + body.radius &&
+				(airborneHeight ?? height) <
+					world.sampler.sampleSurfaceY(npc, world.mode) + body.height
+			);
+		})
+	)
+		return { reason: "Blocked by NPC." };
 	const floor = resolveTraversalFloor(
 		world,
 		area,
@@ -469,6 +529,7 @@ function checkPosition(
 		airborneHeight === undefined
 			? MAX_STEP_HEIGHT
 			: Math.max(0, airborneHeight - height),
+		activeVehicle,
 	);
 	if (!floor)
 		return { reason: "No reachable floor (water, void or step too high)." };
@@ -480,20 +541,54 @@ function checkPosition(
 		{
 			ignoredObjectIds: world.profiledObjects,
 			walkableSurface: !!floor.surface,
+			terrainAt: world.sampler.getMovementTile,
+			activeVehicle,
 		},
 	);
 	if (!movement.canMove) return { reason: movement.reason };
 	const position = { ...point, height: floor.height };
 	for (const candidate of world.candidates(point.x, point.y)) {
-		if (candidate.solid && intersectsTraversalSolid(candidate.solid, position))
+		if (
+			(candidate.solid ?? candidate.floor)?.id ===
+			activeVehicle?.vehicleObjectInstanceId
+		)
+			continue;
+		if (
+			candidate.solid &&
+			intersectsTraversalSolid(
+				candidate.solid,
+				position,
+				halfWidth,
+				activeVehicle?.vehicleType === "horse" ? 2.5 : PLAYER_BODY_HEIGHT,
+			)
+		)
 			return {
 				reason: `Blocked by ${world.labels.get(candidate.solid.id) ?? "solid object"}.`,
 			};
 		if (candidate.floor) {
 			const top = floorHeightAt(candidate.floor, point.x, point.y);
+			if (activeVehicle?.vehicleType === "boat") {
+				// A hull brushes a pier before its center reaches the deck.
+				for (const dx of [-halfWidth, halfWidth]) {
+					for (const dy of [-halfWidth, halfWidth]) {
+						const deck = floorHeightAt(
+							candidate.floor,
+							point.x + dx,
+							point.y + dy,
+						);
+						if (
+							deck !== undefined &&
+							deck >= position.height - EPS &&
+							deck < position.height + PLAYER_BODY_HEIGHT
+						)
+							return { reason: "Blocked by deck." };
+					}
+				}
+			}
 			if (
 				top !== undefined &&
-				top > floor.height + MAX_STEP_HEIGHT + EPS &&
+				(activeVehicle?.vehicleType === "boat" ||
+					top > floor.height + MAX_STEP_HEIGHT + EPS) &&
 				top < floor.height + PLAYER_BODY_HEIGHT
 			)
 				return { reason: "Raised floor blocks movement." };
@@ -534,6 +629,7 @@ export function sweepTraversal(
 	from: TraversalPosition,
 	delta: { x: number; y: number },
 	airborneHeight?: number,
+	activeVehicle?: MovementResolveOptions["activeVehicle"],
 ) {
 	const count = Math.max(1, Math.ceil(Math.hypot(delta.x, delta.y) / 0.04));
 	const path = [from];
@@ -546,6 +642,7 @@ export function sweepTraversal(
 			{ x: from.x + (delta.x * i) / count, y: from.y + (delta.y * i) / count },
 			path[path.length - 1].height,
 			airborneHeight,
+			activeVehicle,
 		);
 		if (!result.position) {
 			reason = result.reason;

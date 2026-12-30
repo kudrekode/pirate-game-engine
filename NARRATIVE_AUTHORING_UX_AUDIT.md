@@ -33,7 +33,8 @@ Primary evidence:
 
 Start with a working walkable Village area and its existing player spawn/startup configuration. Art creation, terrain painting and optional portraits are excluded. Entry means starting at the village entrance; actual travel from another area would additionally require a source area and link. Gate use is an item-locked door transition to an arrival point beyond it, within the same area, with a layout that permits walking back to Guard. This measures successful gate use, not the construction of a sealed physical enclosure. A permanently opened physical gate/collider is not supported by this door contract.
 
-The following is the closest straightforward authorable route using current UI, with two explicit compromises: a **rule-driven reward prop** instead of a permission-gated native container, and **state-conditioned responses** instead of an automatically changed greeting. An exact literal implementation of all requested behavior is unavailable today. Metrics must not disguise this.
+The following is the closest straightforward authorable route using current UI, with two explicit compromises: a **rule-driven reward prop** instead of a permission-gated native container, and **state-conditioned responses** instead of an automatically changed greeting. An exact literal implementation of all requested behavior is unavailable today. Metrics must not di
+sguise this.
 
 Names in backticks below are audit aliases for generated IDs, not instructions to hand-enter them: `guardDef`, `guardPlaced`, `chestDef`, `chestPlaced`, `gateDef`, `gatePlaced`, `key`, `quest`, `conversation`, `gateArrival`, `chestRule`, `deniedScene`, `foundScene`, `village`. Only `guard_permission` and `guard_refused` are manually named state keys. `guard_refused` records the original No and is never reset by later acceptance.
 

@@ -5,6 +5,7 @@ import {
 	createPlaceholderMeshGroup,
 	type PlaceholderSelectionMetadata,
 } from "./placeholderMeshes";
+import { applyAssetVariantPresentation } from "./threeAssetVariantPresentation";
 import type { ThreePerformanceDiagnostics } from "./threePerformanceDiagnostics";
 import type { ThreeVisualAssetAnalysis } from "./threeVisualAssetAnalysis";
 import {
@@ -16,6 +17,17 @@ import type { ThreeVisualAssetDefinition } from "./threeVisualAssetRegistry";
 import { resolveThreeVisualAssetTransform } from "./threeVisuals";
 import { applyWorldKitMaterials } from "./worldKitMaterials";
 import { applyShadowRole } from "./worldPresentation";
+
+/** SkeletonUtils gives each skinned instance its own GPU bone texture.
+ * Geometry, materials and the cached source remain owned by the asset loader. */
+export function disposeCloneSkeletons(root: THREE.Object3D) {
+	const skeletons = new Set<THREE.Skeleton>();
+	root.traverse((node) => {
+		const mesh = node as THREE.SkinnedMesh;
+		if (mesh.isSkinnedMesh) skeletons.add(mesh.skeleton);
+	});
+	for (const skeleton of skeletons) skeleton.dispose();
+}
 
 export type ThreeVisualRenderResult = {
 	disposePresentation?: () => void;
@@ -137,13 +149,26 @@ function createMarkerGroup(
 	}
 
 	options.diagnostics?.recordAssetClone(assetRequest.definition.id);
+	const definition = marker.visual.asset;
+	const disposeWorldMaterials = applyWorldKitMaterials(
+		assetRequest.object,
+		definition.variant?.baseAssetId ?? definition.id,
+		marker.id,
+	);
+	const disposeVariant = applyAssetVariantPresentation(
+		assetRequest.object,
+		definition.variant,
+		definition.attachmentAsset,
+	);
 	return {
 		assetAnalysis: assetRequest.analysis,
-		disposePresentation: applyWorldKitMaterials(
-			assetRequest.object,
-			assetRequest.definition.id,
-			marker.id,
-		),
+		disposePresentation:
+			disposeWorldMaterials || disposeVariant
+				? () => {
+						disposeVariant?.();
+						disposeWorldMaterials?.();
+					}
+				: undefined,
 		assetCategory: assetRequest.definition.category,
 		assetDefinitionId: assetRequest.definition.id,
 		assetStatus: "loaded",

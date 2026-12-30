@@ -1,0 +1,19 @@
+.cinematic-editor-actions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+}
+
+.cinematic-coordinate-fields,
+.cinematic-timing-fields {
+	display: grid;
+	gap: 8px;
+}
+
+.cinematic-coordinate-fields {
+	grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.cinematic-timing-fields {
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+}

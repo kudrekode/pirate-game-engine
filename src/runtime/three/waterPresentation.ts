@@ -1,10 +1,7 @@
 import * as THREE from "three";
-import {
-	getTerrainSurfaceY,
-	isTerrainWaterTileId,
-} from "../../data/terrainHeight";
+import { isTerrainWaterTileId } from "../../data/terrainHeight";
 import { createTerrainSurfaceSampler } from "../../data/terrainSurface";
-import type { GameArea } from "../../types/game";
+import type { AreaThemeConfig, GameArea } from "../../types/game";
 import { createWorldMaterial } from "./worldPresentation";
 
 export type CoastlineDirection = "east" | "north" | "south" | "west";
@@ -62,13 +59,22 @@ export function isWaterTerrainId(tileId: string | undefined): boolean {
 	return isTerrainWaterTileId(tileId);
 }
 
-export function createWaterPresentationState(): WaterPresentationState {
+export function createWaterPresentationState(
+	atmosphere?: AreaThemeConfig["atmosphere"],
+): WaterPresentationState {
 	const time = { value: 0 };
 	const waterMaterial = createWorldMaterial("water", {
 		opacity: WATER_BASE_OPACITY,
 	});
 	waterMaterial.depthWrite = false;
 	waterMaterial.transparent = true;
+	const moonlit = atmosphere === "moonlit";
+	const blueHour = atmosphere === "blue-hour";
+	if (moonlit) {
+		waterMaterial.color.setHex(0x283755);
+		waterMaterial.roughness = 0.27;
+	}
+	if (blueHour) waterMaterial.color.setHex(0x42535a);
 	// Small world-space ripples in the existing Standard material: lighting,
 	// shadows, fog and colour management remain Three's normal rendering path.
 	waterMaterial.onBeforeCompile = (shader) => {
@@ -87,6 +93,21 @@ export function createWaterPresentationState(): WaterPresentationState {
 				float swell = sin(vCoastalPosition.x * 1.7 + vCoastalPosition.z * 2.3 + coastalTime * 0.65);
 				float ripple = sin(vCoastalPosition.x * 5.1 - vCoastalPosition.z * 3.8 + coastalTime * 0.9);
 				diffuseColor.rgb *= 1.0 + swell * 0.16 + ripple * 0.045;
+				${
+					moonlit || blueHour
+						? `
+				vec3 viewRay = normalize(vCoastalPosition - cameraPosition);
+				float angle = viewRay.x - 0.28 * -viewRay.z;
+				float path = exp(-angle * angle * 31.0) * max(0.0, -viewRay.z);
+				vec2 p = vCoastalPosition.xz;
+				float gust = sin(p.x * 3.3 + p.y * .7 + coastalTime * .3) * cos(p.x * 1.9 - p.y * 1.2);
+				float crest = sin(p.y * 21.0 + 3.2 * swell + 2.3 * ripple + gust + coastalTime);
+				float glint = smoothstep(.66, 1.0, crest) * smoothstep(-.25, .79, gust);
+				diffuseColor.rgb += ${blueHour ? "vec3(.14,.14,.135)" : "vec3(.16,.12,.21)"} * path * glint;
+				diffuseColor.rgb += ${blueHour ? "vec3(.038,.047,.056)" : "vec3(.023,.016,.035)"} * pow(1.0 - abs(viewRay.y), 4.0);
+				`
+						: ""
+				}
 			`,
 				)
 				.replace(
@@ -101,10 +122,15 @@ export function createWaterPresentationState(): WaterPresentationState {
 			`,
 				);
 	};
-	waterMaterial.customProgramCacheKey = () => "coastal-water-v1";
+	waterMaterial.customProgramCacheKey = () =>
+		blueHour
+			? "blue-hour-water-v1"
+			: moonlit
+				? "moonlit-water-v1"
+				: "coastal-water-v1";
 
 	const coastlineMaterial = new THREE.MeshStandardMaterial({
-		color: 0xffffff,
+		color: blueHour ? 0x9b9079 : moonlit ? 0x626173 : 0xffffff,
 		depthWrite: true,
 		metalness: 0,
 		opacity: COASTLINE_BASE_OPACITY,
@@ -117,6 +143,8 @@ export function createWaterPresentationState(): WaterPresentationState {
 		opacity: SHALLOW_WATER_BASE_OPACITY,
 	});
 	shallowWaterMaterial.depthWrite = false;
+	if (moonlit) shallowWaterMaterial.color.setHex(0x444264);
+	if (blueHour) shallowWaterMaterial.color.setHex(0x68776d);
 	shallowWaterMaterial.transparent = true;
 	shallowWaterMaterial.vertexColors = true;
 
@@ -139,8 +167,9 @@ export function updateWaterPresentation(
 
 export function deriveCoastlineEdges(
 	area: WaterPresentationArea | undefined,
+	sampler = area && createTerrainSurfaceSampler(area),
 ): CoastlineEdge[] {
-	if (!area) {
+	if (!area || !sampler) {
 		return [];
 	}
 
@@ -178,12 +207,11 @@ export function deriveCoastlineEdges(
 				continue;
 			}
 
-			const waterSurfaceY = getTerrainSurfaceY(
-				area,
+			const waterSurfaceY = sampler.getCellSurfaceY(
 				adjacentWaterX,
 				adjacentWaterY,
 			);
-			const landSurfaceY = getTerrainSurfaceY(area, tile.x, tile.y);
+			const landSurfaceY = sampler.getCellSurfaceY(tile.x, tile.y);
 			let worldX = tile.x - centerX;
 			let worldZ = tile.y - centerZ;
 			if (direction === "north") {
@@ -267,11 +295,11 @@ function gridToWorld(area: WaterPresentationArea, x: number, y: number) {
 	};
 }
 
-function getCoastlineGeometry(
+function getCoastlineVertices(
 	area: WaterPresentationArea,
 	edge: CoastlineEdge,
-): THREE.BufferGeometry {
-	const sampler = createTerrainSurfaceSampler(area);
+	sampler: ReturnType<typeof createTerrainSurfaceSampler>,
+): ShoreVertex[] {
 	const landInset = 0.01;
 	const waterInset = COASTLINE_STRIP_WIDTH;
 	const x0 = edge.gridX - 0.5;
@@ -310,41 +338,36 @@ function getCoastlineGeometry(
 	const landEndWorld = gridToWorld(area, landEnd.x, landEnd.y);
 	const waterEndWorld = gridToWorld(area, waterEnd.x, waterEnd.y);
 	const waterStartWorld = gridToWorld(area, waterStart.x, waterStart.y);
-	const geometry = createQuadGeometry(
-		[
-			{
-				x: landStartWorld.x,
-				y: sampler.sampleSmoothSurfaceY(landStart) + COASTLINE_Y_OFFSET,
-				z: landStartWorld.z,
-			},
-			{
-				x: landEndWorld.x,
-				y: sampler.sampleSmoothSurfaceY(landEnd) + COASTLINE_Y_OFFSET,
-				z: landEndWorld.z,
-			},
-			{
-				x: waterEndWorld.x,
-				y: edge.waterSurfaceY + COASTLINE_Y_OFFSET,
-				z: waterEndWorld.z,
-			},
-			{
-				x: waterStartWorld.x,
-				y: edge.waterSurfaceY + COASTLINE_Y_OFFSET,
-				z: waterStartWorld.z,
-			},
-		],
-		[1, 1, 1, 1],
-	);
-	const sand = new THREE.Color(0xc7b791);
-	const wet = new THREE.Color(0x77998c);
-	geometry.setAttribute(
-		"color",
-		new THREE.Float32BufferAttribute(
-			[sand, sand, wet, wet].flatMap((color) => [color.r, color.g, color.b, 1]),
-			4,
-		),
-	);
-	return geometry;
+	return [
+		{
+			x: landStartWorld.x,
+			y:
+				sampler.getCornerSurfaceY(
+					Math.round(landStart.x + 0.5),
+					Math.round(landStart.y + 0.5),
+				) + COASTLINE_Y_OFFSET,
+			z: landStartWorld.z,
+		},
+		{
+			x: landEndWorld.x,
+			y:
+				sampler.getCornerSurfaceY(
+					Math.round(landEnd.x + 0.5),
+					Math.round(landEnd.y + 0.5),
+				) + COASTLINE_Y_OFFSET,
+			z: landEndWorld.z,
+		},
+		{
+			x: waterEndWorld.x,
+			y: edge.waterSurfaceY + COASTLINE_Y_OFFSET,
+			z: waterEndWorld.z,
+		},
+		{
+			x: waterStartWorld.x,
+			y: edge.waterSurfaceY + COASTLINE_Y_OFFSET,
+			z: waterStartWorld.z,
+		},
+	];
 }
 
 function getShallowWaterGeometry(
@@ -405,24 +428,40 @@ export function createCoastlinePresentation(
 	area: WaterPresentationArea | undefined,
 	state: WaterPresentationState,
 ): CoastlinePresentation {
-	const edges = deriveCoastlineEdges(area);
-	if (!area) {
-		return { edges, meshes: [] };
-	}
-	const meshes = edges.flatMap((edge) => {
-		const coastlineMesh = new THREE.Mesh(
-			getCoastlineGeometry(area, edge),
-			state.coastlineMaterial,
-		);
-		applyPresentationMetadata(coastlineMesh, "coastline");
+	if (!area) return { edges: [], meshes: [] };
+	const sampler = createTerrainSurfaceSampler(area);
+	const edges = deriveCoastlineEdges(area, sampler);
+	if (!edges.length) return { edges, meshes: [] };
 
-		const shallowWaterMesh = new THREE.Mesh(
+	// Opaque bank strips share one material. Keep translucent shallows separate
+	// so Three can still depth-sort them with water and other transparent meshes.
+	const positions: number[] = [];
+	const colors: number[] = [];
+	const indices: number[] = [];
+	const sand = new THREE.Color(0xc7b791);
+	const wet = new THREE.Color(0x77998c);
+	const shallows = edges.map((edge) => {
+		const base = positions.length / 3;
+		getCoastlineVertices(area, edge, sampler).forEach((vertex, i) => {
+			positions.push(vertex.x, vertex.y, vertex.z);
+			const color = i < 2 ? sand : wet;
+			colors.push(color.r, color.g, color.b, 1);
+		});
+		indices.push(base, base + 1, base + 2, base + 2, base + 3, base);
+		const mesh = new THREE.Mesh(
 			getShallowWaterGeometry(area, edge),
 			state.shallowWaterMaterial,
 		);
-		applyPresentationMetadata(shallowWaterMesh, "shallowWater");
-		return [coastlineMesh, shallowWaterMesh];
+		applyPresentationMetadata(mesh, "shallowWater");
+		return mesh;
 	});
-
-	return { edges, meshes };
+	const bank = new THREE.BufferGeometry();
+	bank.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+	bank.setAttribute("color", new THREE.Float32BufferAttribute(colors, 4));
+	bank.setIndex(indices);
+	bank.computeVertexNormals?.();
+	bank.computeBoundingSphere();
+	const coast = new THREE.Mesh(bank, state.coastlineMaterial);
+	applyPresentationMetadata(coast, "coastline");
+	return { edges, meshes: [coast, ...shallows] };
 }

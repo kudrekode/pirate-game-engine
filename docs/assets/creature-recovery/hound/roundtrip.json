@@ -1,0 +1,53 @@
+{
+	"blender": "5.2.0 LTS",
+	"sha256": "b7ac7c93b89136d41e3027fbf684d4968b8382122be6bc5959e654639a3facc2",
+	"bytes": 1627836,
+	"triangles": 29558,
+	"joints": 26,
+	"primitives": 6,
+	"embeddedImages": 1,
+	"boundsMetres": {
+		"across": {
+			"min": -0.226,
+			"max": 0.225
+		},
+		"alongBlenderY": {
+			"min": -0.937,
+			"max": 1.046
+		},
+		"up": {
+			"min": 0.006,
+			"max": 1.068
+		}
+	},
+	"clips": {
+		"Idle": {
+			"seconds": 2.5,
+			"sampleJoint": "Brush.3",
+			"peakTravelMetres": 0.137
+		},
+		"Walk": {
+			"seconds": 1.167,
+			"sampleJoint": "Fore.Paw.L",
+			"peakTravelMetres": 0.303,
+			"frontLeftSoleHeightMetres": {
+				"min": 0.004,
+				"max": 0.047
+			}
+		},
+		"Run": {
+			"seconds": 0.75,
+			"sampleJoint": "Hind.Paw.R",
+			"peakTravelMetres": 0.308,
+			"frontLeftSoleHeightMetres": {
+				"min": 0.004,
+				"max": 0.096
+			}
+		},
+		"Attack": {
+			"seconds": 0.833,
+			"sampleJoint": "Jaw",
+			"peakTravelMetres": 0.167
+		}
+	}
+}

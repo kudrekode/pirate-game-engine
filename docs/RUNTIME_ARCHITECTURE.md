@@ -72,6 +72,27 @@ Play mode starts from a cloned project snapshot and creates a `RuntimeSession` i
 
 Runtime helpers may mutate this state. Editor defaults must not be mutated by a play session.
 
+### Story graphs
+
+`GameProject.storyGraphs` holds typed nodes, control-flow connections and editor
+positions. The Story editor uses the shared catalogue to validate references
+and cycles. Each runtime adapter sends player interactions, dialogue choices
+and cinematic outcomes to the same runner. The runner observes changes to
+position, inventory, flags, quests and enemy defeats, then uses the existing
+rule, quest and area-transition helpers to apply actions.
+
+An entry has at most one active cursor. Repeatable entries can start again
+after the cursor completes. A wait listens for a later matching event and
+can resume into a loop. Each synchronous segment has a fixed step limit.
+Play Cinematic waits for its own playback to finish or be skipped.
+
+Game saves retain cursors, timer time remaining and once-only effects.
+Continue restores these records without emitting New Game. Saves use the
+authored gameplay revision, with node placement and titles excluded from
+the revision so rearranging the canvas preserves Continue. Known bundled
+Merewatch saves migrate from the original slot without replaying Oswin's
+accepted offer or rewards.
+
 ## Shared Runtime Helpers
 
 Shared helpers are renderer-independent and own gameplay semantics:
@@ -318,7 +339,7 @@ Version-1 saves optionally include `player.equippedWeaponId`, validated against
 an owned sword item. Absent fields restore unarmed for older saves. Continue loads
 the attachment from semantic state without replaying Pickup/Equip. No renderer
 objects, bone references, grip pose or animation clocks are persisted. See
-`MELEE_WEAPON_V1_RESULT.md` for the bounded acceptance and art review.
+`docs/reports/MELEE_WEAPON_V1_RESULT.md` for the bounded acceptance and art review.
 
 `gameSave.ts` stores semantic session progress in version 1 plain JSON. Both
 adapters restore a fresh cloned session and rebuild visuals without rerunning
@@ -331,16 +352,20 @@ shared rounded grid cell. Shared area transitions invalidate stale traversal.
 
 One browser-local slot per authored content fingerprint uses a separate
 `adventure-builder-game-save-v1:` localStorage key. Canonical FNV-1a 128 identity
-excludes the active editor-area selection, so unchanged imports/reloads match.
-Authored content changes create a different revision/slot; version 1 does not
-migrate progress across edits. The fingerprint is not an authentication scheme.
+ignores the active editor area, dialogue graph layout, rule folders and rule-to-folder
+assignments. Other authored edits still create a separate revision and slot.
+Continue can recover a version-1 save whose older fingerprint matches the project
+with its original rule folders and assignments. On successful recovery, it copies
+the validated save to the current key when storage allows. Older saves retain their
+original key, so a project whose folder data already changed may need its original
+folder data for the first recovery.
 Validation rejects corrupt, unsupported, mismatched or invalid-reference payloads.
 There are no new authored schema fields or renderer-specific save formats.
 
 Play offers Continue/New Game when a slot exists. New Game and Restart retain
 old saves until explicit replacement. Manual save is refused during modal/startup/
 end states and asynchronous cutscene action sequences. Inventory/quest displays
-initialize silently on Continue. See [the result report](../RUNTIME_PARITY_SAVE_GAME_RESULT.md)
+initialize silently on Continue. See [the result report](reports/RUNTIME_PARITY_SAVE_GAME_RESULT.md)
 and its two opt-in real-input browser checks for current evidence and limits.
 
 ## Movement V2

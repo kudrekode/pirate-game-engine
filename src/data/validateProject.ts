@@ -738,6 +738,34 @@ export function validateProject(project: GameProject): ValidationIssue[] {
 	const portraitIds = new Set(portraitPresets.map((asset) => asset.id));
 	project.cutscenes.forEach((cutscene, index) => {
 		checkReference(
+			context.areaIds,
+			cutscene.cinematic?.areaId,
+			"area",
+			`cutscenes.${index}.cinematic.areaId`,
+			"Cutscene",
+			cutscene.id,
+		);
+		const area = project.areas.find(
+			(entry) => entry.id === cutscene.cinematic?.areaId,
+		);
+		if (area) {
+			const actorIds = new Set([
+				"runtime_player",
+				...area.npcs.map((npc) => npc.id),
+			]);
+			cutscene.cinematic?.cues?.forEach((cue, cueIndex) => {
+				if (cue.type === "actor")
+					checkReference(
+						actorIds,
+						cue.actorId,
+						"actor in the cinematic area",
+						`cutscenes.${index}.cinematic.cues.${cueIndex}.actorId`,
+						"Cutscene",
+						cutscene.id,
+					);
+			});
+		}
+		checkReference(
 			backgroundIds,
 			cutscene.backgroundImageId,
 			"background asset",

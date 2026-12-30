@@ -24,14 +24,255 @@ import {
 } from "../../data/worldAssetTraversal";
 export type ThreeVisualAssetDefinition = VisualAssetDefinition & {
 	traversal?: AssetTraversalProfile;
+	/** Single-primitive distant scenery in the same local coordinates as this GLB. */
+	distantModel?: VisualAssetDefinition;
+	mountedSeat?: { height: number; node?: string };
+	gaitSpeeds?: { walk: number; run: number };
+	attackClipSources?: Record<string, string>;
+	swordWard?: { assetId: string; clipName: string };
+	variant?: AssetCreatorVariant;
+	attachmentAsset?: ThreeVisualAssetDefinition;
 };
 
 import { characterAssetProblem } from "../../data/characterAssets";
-import type { CharacterGameAsset } from "../../types/game";
+import type { AssetCreatorVariant, CharacterGameAsset } from "../../types/game";
 
 // Built-in/demo registry only. These assets live under public/ so Vite serves
 // them from the same stable URLs in dev and production builds.
-export const THREE_VISUAL_ASSET_REGISTRY: ThreeVisualAssetDefinition[] = [
+const builtInAssets: ThreeVisualAssetDefinition[] = [
+	...(
+		[
+			["chapel-arch", "Ashen Chapel Arch"],
+			["chapel-wall", "Ruined Lancet Wall"],
+			["vigil-altar", "Vigil Altar"],
+			["mere-mouth", "Schist Cavern Mouth"],
+			["cinder-crystal", "Cinder Crystal"],
+			["cave-vault", "Schist Cavern Vault"],
+		] as const
+	).map(
+		([key, name]): ThreeVisualAssetDefinition => ({
+			id: `chapter-${key}`,
+			name,
+			kind: "glb",
+			category: "environment",
+			browserCategory: key.startsWith("chapel-") ? "Buildings" : "Props",
+			url: `/assets/hollow-kingdom/chapter-one/${key}.glb`,
+			castShadow: true,
+			receiveShadow: true,
+			traversal: WORLD_ASSET_TRAVERSAL[`chapter-${key}`],
+			tags: ["hollow-kingdom"],
+		}),
+	),
+	{
+		id: "mere-fen-hound",
+		name: "Fen Hound",
+		kind: "glb",
+		category: "character",
+		url: "/assets/hollow-kingdom/art-library/creatures/fen-hound.glb",
+		thumbnailUrl: "/assets/hollow-kingdom/art-library/creatures/fen-hound.jpg",
+		defaultRotationOffset: 180,
+		animations: {
+			idle: { clipName: "Idle" },
+			walk: { clipName: "Walk" },
+			run: { clipName: "Run" },
+			attack: { clipName: "Attack" },
+		},
+		castShadow: true,
+		receiveShadow: true,
+		tags: ["hollow-kingdom", "merewatch-art-library", "creature", "hound"],
+	},
+	{
+		id: "chapter-mere-drake",
+		name: "Mere Drake",
+		kind: "glb",
+		category: "character",
+		url: "/assets/hollow-kingdom/chapter-one/drake.glb",
+		defaultRotationOffset: 180,
+		animations: {
+			idle: { clipName: "Idle" },
+			walk: { clipName: "Walk" },
+			attack: { clipName: "Bite" },
+			hit: { clipName: "Hit" },
+			defeated: { clipName: "Death" },
+		},
+		castShadow: true,
+		receiveShadow: true,
+		tags: ["hollow-kingdom", "creature"],
+	},
+	...(
+		[
+			["wayfarer", "Cloaked Wayfarer"],
+			["ferryman", "Merewatch Ferryman"],
+			["poacher", "Ashwood Poacher"],
+		] as const
+	).map(
+		([key, name]): ThreeVisualAssetDefinition => ({
+			...PROCEDURAL_MANNEQUIN_V0_ASSET,
+			id: `mere-${key}`,
+			name,
+			url: `/assets/hollow-kingdom/${key}.glb`,
+			animations: {
+				...PROCEDURAL_MANNEQUIN_V0_ASSET.animations,
+				...(key === "wayfarer" && {
+					ride: { assetId: "mere-rider-actions", clipName: "Ride" },
+				}),
+			},
+			materialProfile: "preserve",
+			tags: ["hollow-kingdom", "golden-skeleton"],
+		}),
+	),
+	...(
+		[
+			["cottage", "Crooked Cottage", "Buildings"],
+			["cobbles", "Merewatch Cobbles", "Buildings"],
+			["well", "Winding Well", "Props"],
+			["lantern", "Horn Lantern", "Props"],
+			["dock", "Mooring Deck", "Buildings"],
+			["watchtower", "Beacon Tower", "Buildings"],
+			["spruce", "Merewatch Spruce", "Nature"],
+			["verge", "Heath and Loose Stone", "Nature"],
+			["crag", "Schist Outcrop", "Nature"],
+			["barrel", "Coopered Cask", "Props"],
+		] as const
+	).map(
+		([key, name, browserCategory]): ThreeVisualAssetDefinition => ({
+			id: `mere-${key}`,
+			name,
+			kind: "glb",
+			category: "environment",
+			browserCategory,
+			url: `/assets/hollow-kingdom/${key}.glb`,
+			defaultScale: 1,
+			castShadow: true,
+			receiveShadow: true,
+			traversal: WORLD_ASSET_TRAVERSAL[`mere-${key}`],
+			distantModel:
+				key === "spruce"
+					? {
+							id: "mere-spruce-distant",
+							name: "Distant spruce",
+							kind: "glb",
+							url: "/assets/hollow-kingdom/cottage-lane/spruce-far.glb",
+						}
+					: undefined,
+			tags: [
+				"hollow-kingdom",
+				"merewatch",
+				...(key === "spruce" ? ["foliage", "tree"] : []),
+				...(key === "verge" ? ["foliage", "groundcover"] : []),
+			],
+		}),
+	),
+	...(
+		[
+			["cottage", "Merewatch Hearth Cottage", "Buildings", []],
+			["ash", "Wind-shaped Ash", "Nature", ["foliage", "tree"]],
+			["bank", "Fern and Schist Bank", "Nature", ["foliage", "groundcover"]],
+			["wall", "Dry Schist Wall", "Buildings", []],
+			["woodpile", "Riven Cordwood Stack", "Props", []],
+		] as const
+	).map(
+		([key, name, browserCategory, tags]): ThreeVisualAssetDefinition => ({
+			id: `mere-lane-${key}`,
+			name,
+			kind: "glb",
+			category: "environment",
+			browserCategory,
+			url: `/assets/hollow-kingdom/cottage-lane/${key}.glb`,
+			defaultScale: 1,
+			castShadow: true,
+			receiveShadow: true,
+			traversal: WORLD_ASSET_TRAVERSAL[`mere-lane-${key}`],
+			distantModel:
+				key === "ash"
+					? {
+							id: "mere-lane-ash-distant",
+							name: "Distant ash",
+							kind: "glb",
+							url: "/assets/hollow-kingdom/cottage-lane/ash-far.glb",
+						}
+					: undefined,
+			tags: [
+				"hollow-kingdom",
+				"merewatch",
+				...(key === "cottage" ? [] : ["static-scenery"]),
+				...tags,
+			],
+		}),
+	),
+	{
+		id: "mere-skiff",
+		name: "Oswin's Lake Skiff",
+		kind: "glb",
+		url: "/assets/hollow-kingdom/skiff.glb",
+		category: "vehicle",
+		defaultScale: 1,
+		defaultHeightOffset: -0.19,
+		defaultRotationOffset: 180,
+		mountedSeat: { height: 0.49 },
+		castShadow: true,
+		receiveShadow: true,
+		tags: ["hollow-kingdom", "boat"],
+	},
+	{
+		id: "courser-actions",
+		name: "Courser forehoof actions",
+		kind: "glb",
+		category: "character",
+		animationOnly: true,
+		hiddenFromBrowser: true,
+		url: "/assets/hollow-kingdom/courser-actions.glb",
+	},
+	{
+		id: "mere-courser",
+		name: "Chapel Courser",
+		kind: "glb",
+		category: "character",
+		url: "/assets/hollow-kingdom/horse.glb",
+		defaultRotationOffset: 180,
+		castShadow: true,
+		receiveShadow: true,
+		gaitSpeeds: { walk: 3.8, run: 6.6 },
+		animations: {
+			idle: { clipName: "HorseIdle" },
+			walk: { clipName: "HorseWalk" },
+			run: { clipName: "HorseCanter" },
+			attack: { assetId: "courser-actions", clipName: "PawStrike" },
+		},
+		attackClipSources: {
+			PawLift: "courser-actions",
+			PawStrike: "courser-actions",
+		},
+	},
+	{
+		id: "mere-horse",
+		name: "Bracken, Merewatch Mare",
+		kind: "glb",
+		url: "/assets/hollow-kingdom/horse.glb",
+		category: "vehicle",
+		defaultScale: 1,
+		defaultRotationOffset: 180,
+		mountedSeat: { height: 1.52, node: "Saddle" },
+		gaitSpeeds: { walk: 3.8, run: 6.6 },
+		animations: {
+			idle: { clipName: "HorseIdle" },
+			walk: { clipName: "HorseWalk" },
+			run: { clipName: "HorseCanter" },
+		},
+		castShadow: true,
+		receiveShadow: true,
+		tags: ["hollow-kingdom", "horse"],
+	},
+	{
+		id: "mere-rider-actions",
+		name: "Merewatch Rider",
+		kind: "glb",
+		url: "/assets/hollow-kingdom/rider.glb",
+		category: "character",
+		animationOnly: true,
+		hiddenFromBrowser: true,
+		tags: ["animation", "golden-skeleton"],
+	},
 	{
 		id: "weapon-bow-v1",
 		name: "Bow",
@@ -64,6 +305,36 @@ export const THREE_VISUAL_ASSET_REGISTRY: ThreeVisualAssetDefinition[] = [
 		hiddenFromBrowser: true,
 		url: "/assets/derived/humanoid-animations/golden-bow-v1/actions.glb",
 		tags: ["animation", "golden-skeleton", "bow"],
+	},
+	...(["challenger", "keeper", "freeblade"] as const).map(
+		(role): ThreeVisualAssetDefinition => ({
+			...PROCEDURAL_MANNEQUIN_V0_ASSET,
+			swordWard: { assetId: "bell-ward", clipName: "OutsideWard" },
+			id: `bell-${role}`,
+			name: `Bell Court ${role}`,
+			url: `/assets/hollow-kingdom/bell-court/${role}.glb`,
+			materialProfile: "preserve",
+			tags: ["hollow-kingdom", "golden-skeleton"],
+		}),
+	),
+	{
+		id: "bell-ward",
+		name: "Outside ward",
+		kind: "glb",
+		category: "character",
+		animationOnly: true,
+		hiddenFromBrowser: true,
+		url: "/assets/hollow-kingdom/bell-court/ward.glb",
+	},
+	{
+		id: "bell-hanger",
+		name: "Bell Court hanger",
+		kind: "glb",
+		category: "item",
+		browserCategory: "Props",
+		url: "/assets/hollow-kingdom/bell-court/hanger.glb",
+		castShadow: true,
+		tags: ["sword", "weapon"],
 	},
 	{
 		id: "weapon-sword-v1",
@@ -620,6 +891,55 @@ export const THREE_VISUAL_ASSET_REGISTRY: ThreeVisualAssetDefinition[] = [
 	},
 ];
 
+// Library editions inherit the original scale, orientation, traversal and animation
+// contracts. Both editions remain selectable in the editor and usable in saved games.
+const merewatchEditions = new Map([
+	["mere-well", ["mere-heron-well", "Heron Well", "waterworks/heron-well"]],
+	[
+		"mere-lantern",
+		["mere-tide-lantern", "Tide Lantern", "waterworks/tide-lantern"],
+	],
+	[
+		"mere-ferryman",
+		["mere-oswin-ferryman", "Oswin, Ferry Warden", "humans/oswin"],
+	],
+	[
+		"chapter-mere-drake",
+		["chapter-blackwater-wyrm", "Blackwater Wyrm", "creatures/blackwater-wyrm"],
+	],
+	[
+		"mere-horse",
+		["mere-road-mare", "Bracken, Road Mare", "creatures/bracken-road-mare"],
+	],
+	[
+		"bell-keeper",
+		["bell-tide-keeper", "Edric, Bell Court Keeper", "humans/keeper/keeper"],
+	],
+	[
+		"bell-hanger",
+		["mere-heron-hanger", "Heron Hanger", "armoury/heron-hanger"],
+	],
+]);
+
+export const THREE_VISUAL_ASSET_REGISTRY: ThreeVisualAssetDefinition[] = [
+	...builtInAssets,
+	...builtInAssets.flatMap((base) => {
+		const edition = merewatchEditions.get(base.id);
+		if (!edition) return [];
+		const [id, name, file] = edition;
+		return [
+			{
+				...base,
+				id,
+				name,
+				url: `/assets/hollow-kingdom/art-library/${file}.glb`,
+				thumbnailUrl: `/assets/hollow-kingdom/art-library/${file}.jpg`,
+				tags: [...(base.tags ?? []), "merewatch-art-library"],
+			},
+		];
+	}),
+];
+
 let activeRegistry = THREE_VISUAL_ASSET_REGISTRY;
 
 function getAssetMap(): Map<string, ThreeVisualAssetDefinition> {
@@ -628,8 +948,9 @@ function getAssetMap(): Map<string, ThreeVisualAssetDefinition> {
 
 export function listThreeVisualAssets(
 	projectAssets: CharacterGameAsset[] = [],
+	variants: AssetCreatorVariant[] = [],
 ): ThreeVisualAssetDefinition[] {
-	return [
+	const bases = [
 		...activeRegistry,
 		...projectAssets.flatMap((asset) => {
 			if (characterAssetProblem(asset)) return [];
@@ -644,15 +965,58 @@ export function listThreeVisualAssets(
 			];
 		}),
 	];
+	if (!variants.length) return bases;
+	const byId = new Map(bases.map((asset) => [asset.id, asset]));
+	const definitions = variants.flatMap(
+		(variant): ThreeVisualAssetDefinition[] => {
+			const base = byId.get(variant.baseAssetId);
+			if (!base || base.animationOnly || byId.has(variant.id)) return [];
+			return [
+				{
+					...base,
+					id: variant.id,
+					name: variant.name,
+					hiddenFromBrowser: false,
+					defaultScale: (base.defaultScale ?? 1) * variant.scale,
+					browserCategory:
+						variant.category === "Humans"
+							? "Characters"
+							: variant.category === "Foliage"
+								? "Nature"
+								: variant.category === "Animals"
+									? "Props"
+									: variant.category,
+					variant,
+				},
+			];
+		},
+	);
+	const props = new Map(
+		[...bases, ...definitions].map((asset) => [asset.id, asset]),
+	);
+	return [
+		...bases,
+		...definitions.map((asset) => {
+			const attachmentId = asset.variant?.attachment?.assetId;
+			const prop = attachmentId ? props.get(attachmentId) : undefined;
+			return prop &&
+				prop.id !== asset.id &&
+				!prop.animationOnly &&
+				prop.category !== "character"
+				? { ...asset, attachmentAsset: prop }
+				: asset;
+		}),
+	];
 }
 
 export function getThreeVisualAssetDefinition(
 	assetId: string | undefined,
 	projectAssets: CharacterGameAsset[] = [],
+	variants: AssetCreatorVariant[] = [],
 ): ThreeVisualAssetDefinition | undefined {
 	return assetId
 		? (getAssetMap().get(assetId) ??
-				listThreeVisualAssets(projectAssets).find(
+				listThreeVisualAssets(projectAssets, variants).find(
 					(asset) => asset.id === assetId,
 				))
 		: undefined;

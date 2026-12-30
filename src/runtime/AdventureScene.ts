@@ -50,6 +50,7 @@ import { resolveNPCInstance } from "./npcResolver";
 import { attemptPlayerMove } from "./playerMovementTransaction";
 import {
 	advanceRuntimeProjectiles,
+	areaHasArchery,
 	beginRuntimeBowDraw,
 	releaseRuntimeBowDraw,
 	updateRuntimeBowDraw,
@@ -62,6 +63,7 @@ import {
 } from "./questInteractions";
 import { fireTrigger, type RuleActionContext } from "./ruleEngine";
 import {
+	advanceRuntimeMelee,
 	attemptRuntimeCombatAttack,
 	type RuntimeCombatEvent,
 } from "./runtimeCombat";
@@ -100,8 +102,20 @@ import {
 	type RuntimeSessionState,
 } from "./runtimeSession";
 import type { RuntimeShopPanelState } from "./shopRuntime";
+import {
+	initializeRuntimeStory,
+	queueStoryEvent,
+	type StoryDebugSnapshot,
+	tickRuntimeStory,
+} from "./storyRuntime";
 import { createTraversalWorld, type TraversalWorld } from "./traversal";
-import { equipRuntimeWeapon, getEquippedWeapon } from "./weaponRuntime";
+import {
+	advanceHeldGuard,
+	equipRuntimeWeapon,
+	getEquippedWeapon,
+	raiseGuard,
+	releaseGuard,
+} from "./weaponRuntime";
 
 type WasdKeys = {
 	W: Phaser.Input.Keyboard.Key;
@@ -116,6 +130,7 @@ type InteractKeys = {
 };
 
 type CombatKeys = {
+	Q: Phaser.Input.Keyboard.Key;
 	SPACE: Phaser.Input.Keyboard.Key;
 };
 
@@ -223,6 +238,7 @@ export class AdventureScene extends Phaser.Scene {
 		onDebugEventsChanged?: (events: RuntimeDebugEvent[]) => void,
 		onItemFeedback?: (message: string) => void,
 		private readonly initialSave?: GameSave,
+		private readonly onStoryDebug?: (snapshot: StoryDebugSnapshot) => void,
 	) {
 		super("AdventureScene");
 		this.session = initialSave
@@ -373,6 +389,7 @@ export class AdventureScene extends Phaser.Scene {
 
 	// Phaser scene lifecycle.
 	getSaveSession(): RuntimeSessionState {
+		this.tickStory();
 		assertGameSaveSafe(
 			this.session,
 			!this.playerMarker ||
@@ -445,20 +462,49 @@ export class AdventureScene extends Phaser.Scene {
 			this.setStatus("Saved game continued.");
 			return;
 		}
+		initializeRuntimeStory(this.session, true);
 		startRuntimeSession(
 			this.session,
 			(onDone) => this.fireRuleTrigger({ type: "on_game_start" }, onDone),
 			(event) => this.handleRuntimeProgressionEvent(event),
 		);
+		this.tickStory();
+	}
+
+	private tickStory(deltaMs = 0) {
+		if (!this.session.story || this.isFinished) return;
+		tickRuntimeStory(
+			this.session,
+			{
+				emitRule: (event) => this.handleRuntimeRuleEvent(event),
+				emitProgression: (event) => this.handleRuntimeProgressionEvent(event),
+				canPresent: () =>
+					!this.isCutsceneOpen &&
+					!this.isInventoryOpen &&
+					!this.session.activeShopId,
+				onDebug: this.onStoryDebug,
+			},
+			deltaMs,
+		);
 	}
 
 	// Input translation into shared runtime transactions.
 	update(time: number, delta = 0) {
+		this.tickStory(delta);
 		const bowBlocked =
 			this.isInventoryOpen ||
 			this.isCutsceneOpen ||
 			this.isDialogueOpen ||
 			this.isFinished;
+		if (this.combatKeys?.Q.isDown && !bowBlocked) {
+			if (Phaser.Input.Keyboard.JustDown(this.combatKeys.Q))
+				raiseGuard(this.session, time);
+			else advanceHeldGuard(this.session, time);
+		} else releaseGuard(this.session);
+		if (!bowBlocked)
+			advanceRuntimeMelee(this.session, this.currentArea, time, (event) =>
+				this.handleRuntimeCombatEvent(event),
+			);
 		updateRuntimeBowDraw(this.session, time, bowBlocked);
 		if (
 			this.combatKeys?.SPACE &&
@@ -517,6 +563,7 @@ export class AdventureScene extends Phaser.Scene {
 						this.isDialogueOpen ||
 						this.isFinished,
 				),
+				{ time, emit: (event) => this.handleRuntimeNpcTickEvent(event) },
 			);
 			this.arrowGraphics?.clear();
 			for (const arrow of this.session.projectiles?.arrows ?? []) {
@@ -532,7 +579,7 @@ export class AdventureScene extends Phaser.Scene {
 					);
 			}
 		}
-		if (this.isInventoryOpen) return;
+		if (this.isInventoryOpen || this.isCutsceneOpen) return;
 		if (this.isDialogueOpen && this.activeDialogue) {
 			if (this.wasInteractPressed()) {
 				const active = this.activeDialogue;
@@ -597,6 +644,18 @@ export class AdventureScene extends Phaser.Scene {
 				this.collectPickupObject(interactable.pickup);
 				return;
 			}
+			if (interactable.type === "npc")
+				queueStoryEvent(this.session, {
+					type: "npc",
+					areaId: this.currentArea.id,
+					npcId: targetId,
+				});
+			if (interactable.type === "eventBlock")
+				queueStoryEvent(this.session, {
+					type: "mapEvent",
+					areaId: this.currentArea.id,
+					eventBlockId: targetId,
+				});
 			this.fireRuleTrigger({ type: "on_interact", targetId }, () => {
 				if (
 					interactable.type === "object" &&
@@ -661,6 +720,7 @@ export class AdventureScene extends Phaser.Scene {
 			ENTER: keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.ENTER),
 		};
 		this.combatKeys = {
+			Q: keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.Q),
 			SPACE: keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.SPACE),
 		};
 		const closeMessage = () => {
@@ -769,9 +829,7 @@ export class AdventureScene extends Phaser.Scene {
 	private renderMap() {
 		this.worldLayer?.removeAll(true);
 		this.session.projectiles = undefined;
-		this.projectileWorld = this.session.project.items.some(
-			(item) => item.weapon === "bow",
-		)
+		this.projectileWorld = areaHasArchery(this.session, this.currentArea)
 			? createTraversalWorld(this.session.project, this.currentArea, "blocky")
 			: undefined;
 		this.arrowGraphics = this.projectileWorld
@@ -882,14 +940,15 @@ export class AdventureScene extends Phaser.Scene {
 		}
 
 		this.currentArea.structures.forEach((structure) => {
-			this.renderStructure(structure);
+			if (!structure.scene?.hidden) this.renderStructure(structure);
 		});
 		this.currentArea.objects.forEach((object) => {
-			this.renderObject(object);
+			if (!object.scene?.hidden) this.renderObject(object);
 		});
 		this.currentArea.pickups
 			.filter(
 				(pickup) =>
+					!pickup.scene?.hidden &&
 					!isPickupCollected(
 						pickup,
 						this.runtimeState,
@@ -900,7 +959,7 @@ export class AdventureScene extends Phaser.Scene {
 				this.renderPickup(pickup);
 			});
 		this.currentArea.npcs
-			.filter((npc) => !this.defeatedNpcIds.has(npc.id))
+			.filter((npc) => !npc.scene?.hidden && !this.defeatedNpcIds.has(npc.id))
 			.forEach((npc) => {
 				this.renderNpc(npc);
 			});
@@ -1099,10 +1158,7 @@ export class AdventureScene extends Phaser.Scene {
 		}
 
 		if (event.type === "spawnPlayer") {
-			const eventBlock = this.findEventBlock(event.eventBlockId, event.areaId);
-			if (eventBlock) {
-				this.spawnPlayer(eventBlock);
-			}
+			this.spawnPlayer(event);
 			return;
 		}
 
@@ -1261,7 +1317,8 @@ export class AdventureScene extends Phaser.Scene {
 		if (event.type === "objectMoved") {
 			this.objectMarkers
 				.get(event.objectId)
-				?.setPosition(event.x * this.tileSize, event.y * this.tileSize);
+				?.setPosition(event.x * this.tileSize, event.y * this.tileSize)
+				.setVisible(true);
 			return;
 		}
 
@@ -1393,15 +1450,21 @@ export class AdventureScene extends Phaser.Scene {
 
 	// Shared runtime NPC tick event translation.
 	private updateNpcMovement(time: number) {
-		tickRuntimeNpcs(this.session, this.currentArea, time, (event) =>
-			this.handleRuntimeNpcTickEvent(event),
+		tickRuntimeNpcs(
+			this.session,
+			this.currentArea,
+			time,
+			(event) => this.handleRuntimeNpcTickEvent(event),
+			{ world: this.projectileWorld },
 		);
 	}
 
 	private handleRuntimeNpcTickEvent(event: RuntimeNpcTickEvent) {
 		if (event.type === "npcMoved") {
+			const marker = this.npcMarkers.get(event.npcId);
+			if (!marker) return;
 			this.tweens.add({
-				targets: this.npcMarkers.get(event.npcId),
+				targets: marker,
 				x: event.to.x * this.tileSize + this.tileSize / 2,
 				y: event.to.y * this.tileSize + this.tileSize / 2,
 				duration: event.durationMs,
@@ -1464,7 +1527,11 @@ export class AdventureScene extends Phaser.Scene {
 	}
 
 	// UI/cutscene/dialogue presentation.
-	private showCutscene(cutscene: Cutscene, onDone: () => void) {
+	private showCutscene(
+		cutscene: Cutscene,
+		onDone: () => void,
+		storyPlaybackId?: string,
+	) {
 		this.promptText?.setText("");
 		const width = this.scale.width;
 		const height = this.scale.height;
@@ -1482,6 +1549,8 @@ export class AdventureScene extends Phaser.Scene {
 		const container = this.add.container(0, 0).setDepth(500).setScrollFactor(0);
 		this.uiLayer?.add(container);
 
+		const coveredDialogue = this.activeDialogue?.container;
+		coveredDialogue?.setVisible(false);
 		this.isCutsceneOpen = true;
 		container.add(
 			this.add
@@ -1570,7 +1639,18 @@ export class AdventureScene extends Phaser.Scene {
 			closed = true;
 			this.isCutsceneOpen = false;
 			container.destroy(true);
+			if (this.activeDialogue?.container === coveredDialogue)
+				coveredDialogue?.setVisible(true);
 			onDone();
+			if (cutscene.cinematic) {
+				queueStoryEvent(this.session, {
+					type: "cinematic",
+					cinematicId: cutscene.id,
+					outcome: "finished",
+					playbackId: storyPlaybackId,
+				});
+				this.tickStory();
+			}
 		};
 
 		this.input.once(Phaser.Input.Events.POINTER_DOWN, close);
@@ -1713,8 +1793,18 @@ export class AdventureScene extends Phaser.Scene {
 					)
 					.setInteractive({ useHandCursor: true });
 				choiceText.on(Phaser.Input.Events.POINTER_DOWN, () => {
-					advanceDialogue(active.definition, active.state, choice.id);
-					this.renderActiveDialogueNode();
+					if (this.isCutsceneOpen) return;
+					const origin = active.state.nodeId;
+					if (advanceDialogue(active.definition, active.state, choice.id)) {
+						queueStoryEvent(this.session, {
+							type: "dialogueChoice",
+							dialogueId: active.definition.id,
+							nodeId: origin,
+							choiceId: choice.id,
+						});
+						this.renderActiveDialogueNode();
+						this.tickStory();
+					}
 				});
 				container.add(choiceText);
 			});
@@ -2108,17 +2198,20 @@ export class AdventureScene extends Phaser.Scene {
 
 	private addVehicleVisual(behaviour: VehicleMovementConfig) {
 		this.vehicleVisual?.destroy();
-		if (!this.playerMarker || behaviour.vehicleType !== "boat") {
+		if (!this.playerMarker || behaviour.vehicleType === "cart") {
 			return;
 		}
 
+		const mountedId = this.playerVehicleState.vehicleObjectInstanceId;
+		if (mountedId) this.objectMarkers.get(mountedId)?.setVisible(false);
+		const horse = behaviour.vehicleType === "horse";
 		const hull = this.add
 			.ellipse(
 				0,
 				this.tileSize * 0.08,
 				this.tileSize * 0.86,
-				this.tileSize * 0.52,
-				0x075985,
+				this.tileSize * (horse ? 0.64 : 0.52),
+				horse ? 0x825b40 : 0x075985,
 				0.88,
 			)
 			.setStrokeStyle(2, 0xe0f2fe, 0.86);
@@ -2341,12 +2434,16 @@ export class AdventureScene extends Phaser.Scene {
 			}
 
 			this.promptText?.setText("");
-			this.showCutscene(cutscene, () => {
-				this.fireRuleTrigger(
-					{ type: "on_cutscene_end", cutsceneId: event.cutsceneId },
-					event.onDone,
-				);
-			});
+			this.showCutscene(
+				cutscene,
+				() => {
+					this.fireRuleTrigger(
+						{ type: "on_cutscene_end", cutsceneId: event.cutsceneId },
+						event.onDone,
+					);
+				},
+				event.storyPlaybackId,
+			);
 			return;
 		}
 

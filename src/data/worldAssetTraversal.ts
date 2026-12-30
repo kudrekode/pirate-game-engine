@@ -22,8 +22,57 @@ const box = (x: number, y: number, z: number): TraversalBox => ({
 const solid = (x: number, y: number, z: number): AssetTraversalProfile => ({
 	solids: [box(x, y, z)],
 });
+const well = solid(1.58, 1, 1.58);
+const lantern = solid(0.41, 2.85, 0.41);
+
+const cottage: AssetTraversalProfile = {
+	solids: [
+		box(4.78, 4.6, 4.55),
+		{ min: [2.32, 0, -0.54], max: [2.9, 4.55, 1.36] },
+	],
+};
 
 export const WORLD_ASSET_TRAVERSAL: Record<string, AssetTraversalProfile> = {
+	"chapter-chapel-arch": {
+		solids: [
+			{ min: [-2.7, 0, -0.74], max: [-1.28, 4.0, 0.74] },
+			{ min: [1.28, 0, -0.74], max: [2.7, 4.0, 0.74] },
+		],
+	},
+	"chapter-chapel-wall": solid(6, 3.1, 0.75),
+	"chapter-vigil-altar": solid(2.6, 1.6, 1.05),
+	"chapter-mere-mouth": {
+		solids: [
+			{ min: [-4, 0, -0.9], max: [-1.72, 3.6, 0.9] },
+			{ min: [1.72, 0, -0.9], max: [4, 3.6, 0.9] },
+		],
+	},
+	"chapter-cinder-crystal": solid(1.28, 1.85, 0.86),
+	"mere-cottage": cottage,
+	"mere-lane-cottage": cottage,
+	"mere-lane-ash": solid(0.38, 6, 0.38),
+	"mere-lane-wall": solid(2.8, 0.68, 0.51),
+	"mere-lane-woodpile": solid(1.3, 0.69, 0.64),
+	"mere-well": well,
+	"mere-heron-well": well,
+	"mere-lantern": lantern,
+	"mere-tide-lantern": lantern,
+	"mere-barrel": solid(0.74, 0.93, 0.74),
+	"mere-crag": solid(3.8, 1.6, 2.1),
+	"mere-spruce": solid(0.38, 6, 0.38),
+	"mere-watchtower": solid(3.62, 8, 3.62),
+	"mere-dock": {
+		surfaces: [{ x: [-1, 1], z: [-2, 2], y: [0.83, 0.83] }],
+		solids: [-0.87, 0.87].flatMap((x) =>
+			[-1.56, 1.56].map(
+				(z) =>
+					({
+						min: [x - 0.12, 0, z - 0.12],
+						max: [x + 0.12, 1.44, z + 0.12],
+					}) as TraversalBox,
+			),
+		),
+	},
 	"world-barrel": solid(1.087, 1, 1.087),
 	"world-crate": solid(0.98, 0.7, 1.19),
 	"world-chest": solid(0.5334, 0.5638, 0.5496),

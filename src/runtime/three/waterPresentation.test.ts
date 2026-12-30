@@ -31,6 +31,21 @@ function makeArea(overrides: Partial<GameArea> = {}): GameArea {
 }
 
 describe("water presentation helpers", () => {
+	it("shares the blue-hour palette across the lake, shallows and bank", () => {
+		const { waterMaterial, shallowWaterMaterial, coastlineMaterial } =
+			createWaterPresentationState("blue-hour");
+		expect(waterMaterial.customProgramCacheKey()).toBe("blue-hour-water-v1");
+		expect(waterMaterial.color.getHex()).toBe(0x42535a);
+		expect(shallowWaterMaterial.color.getHex()).toBe(0x68776d);
+		expect(coastlineMaterial.color.getHex()).toBe(0x9b9079);
+		for (const material of [
+			waterMaterial,
+			shallowWaterMaterial,
+			coastlineMaterial,
+		])
+			material.dispose();
+	});
+
 	it("derives cardinal coastline edges from authored land-water terrain", () => {
 		const edges = deriveCoastlineEdges(
 			makeArea({
@@ -85,11 +100,11 @@ describe("water presentation helpers", () => {
 			"east",
 			"west",
 		]);
-		expect(presentation.meshes).toHaveLength(4);
+		expect(presentation.meshes).toHaveLength(3);
 		expect(presentation.meshes[0]?.material).toBe(state.coastlineMaterial);
 		expect(presentation.meshes[1]?.material).toBe(state.shallowWaterMaterial);
-		expect(presentation.meshes[2]?.material).toBe(state.coastlineMaterial);
-		expect(presentation.meshes[3]?.material).toBe(state.shallowWaterMaterial);
+		expect(presentation.meshes[0].geometry.index?.count).toBe(12);
+		expect(presentation.meshes[2]?.material).toBe(state.shallowWaterMaterial);
 		expect(presentation.meshes[0]?.userData).toMatchObject({
 			ignoreTerrainPicking: true,
 			presentationOnly: true,
@@ -142,6 +157,8 @@ describe("water presentation helpers", () => {
 		);
 
 		expect(coastY.length).toBe(4);
+		expect(coastY[0]).toBeCloseTo((5 - 0.82) / 2 + 0.025);
+		expect(coastY[1]).toBeCloseTo(coastY[0]);
 		expect(Math.max(...coastY)).toBeGreaterThan(Math.min(...coastY));
 		expect(Math.min(...coastY)).toBeCloseTo(-0.795);
 		expect(new Set(shallowY.map((value) => value.toFixed(3))).size).toBe(1);
