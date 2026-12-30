@@ -5421,6 +5421,24 @@
 					}
 				},
 				{
+					"id": "hound-at-the-causeway",
+					"npcDefinitionId": "fen-hound",
+					"areaId": "merewatch",
+					"x": 25,
+					"y": 49,
+					"facing": "down",
+					"blocksMovement": true,
+					"movementMode": "stationary",
+					"attributes": {
+						"maxHealth": 100,
+						"health": 100,
+						"faction": "Marsh pack",
+						"alignment": "hostile",
+						"canInteract": false,
+						"movementSpeed": 1
+					}
+				},
+				{
 					"id": "wyrm-on-the-bank",
 					"npcDefinitionId": "shore-wyrm",
 					"areaId": "merewatch",
@@ -10878,6 +10896,21 @@
 			},
 			"defaultMovement": { "movementMode": "stationary", "movementSpeed": 1 },
 			"threeVisual": { "mode": "asset", "assetId": "chapter-blackwater-wyrm" }
+		},
+		{
+			"id": "fen-hound",
+			"name": "Fen Hound",
+			"mapAvatarId": "scout",
+			"defaultAttributes": {
+				"maxHealth": 100,
+				"health": 100,
+				"faction": "Marsh pack",
+				"alignment": "hostile",
+				"canInteract": false,
+				"movementSpeed": 1
+			},
+			"defaultMovement": { "movementMode": "stationary", "movementSpeed": 1 },
+			"threeVisual": { "mode": "asset", "assetId": "mere-fen-hound" }
 		},
 		{
 			"id": "court-keeper",

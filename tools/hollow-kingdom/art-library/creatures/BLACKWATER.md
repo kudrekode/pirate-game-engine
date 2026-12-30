@@ -1,33 +1,30 @@
 # Blackwater Wyrm
 
-The Blackwater Wyrm uses the Chapter One drake's joints and authored movement. Its continuous body joins the shoulders and hips to the trunk. Its rebuilt head has independently moving jaw and cheek lining, a tongue, orbital rims, individual teeth, layered cranial shields and curved, growth-ringed horns. The gill fans fold along weighted ribs. The hide has a packed pigment tile, scale normal map and anatomical vertex colours. The keratin surfaces share a third packed image.
+Blackwater is a wingless marsh predator built for the existing Chapter One drake skeleton and combat clips. The packed Blender source contains an editable hide, mandible and facial assembly, gill fans and skinned fin rays. The game GLB contains seven material groups sharing one armature.
 
-Open `blackwater-wyrm.blend` in Blender 5.2 to work on the four named skinned meshes. The eight actions are in the Action Editor. The independent game asset is `public/assets/hollow-kingdom/art-library/creatures/blackwater-wyrm.glb`.
+## Build and inspect
 
-From the repository root, run the applicable command in PowerShell.
+Run these commands from the repository root in PowerShell with Blender 5.2 installed.
 
 ```powershell
 $blender = 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe'
-# Regenerate the source, reopen it, export and round-trip both game models.
-& $blender -b -t 3 --python-exit-code 1 -P tools/hollow-kingdom/art-library/creatures/blackwater.py
-# Publish edits from the existing .blend and repeat the checks.
-& $blender -b -t 3 --python-exit-code 1 -P tools/hollow-kingdom/art-library/creatures/blackwater.py -- --export-only
-# Photograph the original and upgraded GLBs with identical lights, camera and poses.
-& $blender -b -t 3 --python-exit-code 1 -P tools/hollow-kingdom/art-library/creatures/render.py -- before after
+$tools = 'tools/hollow-kingdom/art-library/creatures'
+$model = 'public/assets/hollow-kingdom/art-library/creatures/blackwater-wyrm.glb'
+$proof = 'docs/assets/creature-recovery/wyrm'
+
+& $blender -b -t 2 --python-exit-code 1 -P "$tools/blackwater.py"
+& $blender -b -t 2 --python-exit-code 1 -P "$tools/blackwater_views.py" -- $model "$proof/after"
+& $blender -b -t 2 --python-exit-code 1 -P "$tools/blackwater_views.py" -- $model "$proof/after" --sweep
+& $blender -b -t 2 --python-exit-code 1 -P "$tools/blackwater_views.py" -- $model ([IO.Path]::ChangeExtension($model, '.jpg')) --thumbnail
 ```
 
-| Final GLB | Measurement |
-| --- | --- |
-| Skeleton and scale | 23 joints, +Z forward, 1 metre per unit |
-| Imported bounds | 1.631 m wide, 1.903 m high, 4.273 m long |
-| Geometry | 37,834 triangles across seven skinned material groups |
-| Gameplay motion | All eight source clip durations and sampled joint excursions agree to the recorded millimetre. Both windup/strike transitions pass the original matrix continuity check. |
+The first command saves the packed source, opens it again, exports to GLB, re-imports the GLB and measures the eight clips. After manual Blender edits, append `-- --export-only` to publish directly from the saved blend.
 
-The validator checks normalised weights, armature binding and exported pigment variation on each material group. The two render pairs use the re-imported meshes at walk frame 9 and bite-windup frame 22.
+The prior art-foundation GLB is preserved in commit `b2c5c36c2fd5090486b93a6724545a37fb88d90d`. To repeat the before photographs, extract that blob to a temporary file, then run the same camera script against it. The Python command writes the binary unchanged on Windows.
 
-| View | Original | Blackwater |
-| --- | --- | --- |
-| Walking | [Whole body](../../../../docs/assets/art-library/creatures/before-whole.jpg) | [Whole body](../../../../docs/assets/art-library/creatures/after-whole.jpg) |
-| Bite windup | [Head](../../../../docs/assets/art-library/creatures/before-head.jpg) | [Head](../../../../docs/assets/art-library/creatures/after-head.jpg) |
+```powershell
+python -c "from pathlib import Path; import subprocess,tempfile; Path(tempfile.gettempdir(),'blackwater-before.glb').write_bytes(subprocess.check_output(['git','show','b2c5c36c2fd5090486b93a6724545a37fb88d90d:public/assets/hollow-kingdom/art-library/creatures/blackwater-wyrm.glb']))"
+& $blender -b -t 2 --python-exit-code 1 -P "$tools/blackwater_views.py" -- (Join-Path ([IO.Path]::GetTempPath()) 'blackwater-before.glb') "$proof/before"
+```
 
-The broad gill fields, tongue and rows of dorsal shields still look regular in close-up. The original limb joint placement gives the hind ankle a sharp bend at this point in the walk. At arena distance the horn and gill silhouettes carry more information than the scale relief. The asset is intended for a single prominent enemy. [Round-trip measurements](../../../../docs/assets/art-library/creatures/roundtrip.json)
+[Recovery comparison and remaining weaknesses](../../../../docs/assets/creature-recovery/wyrm/README.md)

@@ -32,6 +32,8 @@ project.npcs = project.npcs.filter(({ id }) => id === "oswin");
 project.objects = project.objects.filter(
 	({ id }) => id !== "keepers-dispatch" && id !== "poacher-coffer",
 );
+project.objects.find(({ id }) => id === "mere-mare").threeVisual.assetId =
+	"mere-road-mare";
 project.quests = [];
 project.dialogues = [];
 project.rules = [];

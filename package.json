@@ -1,8 +1,11 @@
 {
 	"name": "adventure-game-builder",
 	"private": true,
-	"version": "0.1.0",
+	"version": "0.2.0-preview.1",
 	"type": "module",
+	"engines": {
+		"node": "^22.12.0 || >=24.0.0"
+	},
 	"workspaces": [
 		"apps/asset-studio",
 		"packages/asset-compiler-contract",
@@ -11,6 +14,8 @@
 	],
 	"scripts": {
 		"dev": "vite",
+		"release:preview": "node tools/preview/build.mjs",
+		"bench:movement": "node tools/preview/bench-movement.mjs",
 		"start": "vite",
 		"dev:asset-studio": "npm --workspace @adventure-game-builder/asset-studio run dev",
 		"build": "tsc --noEmit && vite build",
@@ -37,6 +42,7 @@
 		"validate:golden-animation-sources": "node tools/animation-retargeting/validate-source-provenance.mjs",
 		"check:asset-studio": "npm run build:contracts && npm run test:contracts && npm --workspace @adventure-game-builder/asset-studio run check",
 		"test:e2e": "playwright test",
+		"test:e2e:preview": "playwright test e2e/preview-kit.spec.ts --grep @preview-kit",
 		"test:e2e:assets": "playwright test e2e/golden-reference-humanoid.spec.ts e2e/procedural-mannequin.spec.ts",
 		"test:e2e:three-animation": "playwright test e2e/three-animation-smoke.spec.ts",
 		"test:e2e:three-perf": "playwright test e2e/three-perf-smoke.spec.ts --grep @performance",
@@ -78,6 +84,7 @@
 		"@types/react": "^19.2.15",
 		"@types/react-dom": "^19.2.3",
 		"@types/three": "^0.184.1",
+		"fflate": "0.8.3",
 		"husky": "^9.1.7",
 		"jsdom": "^28.1.0",
 		"lint-staged": "^16.4.0",

@@ -2,7 +2,6 @@
 import hashlib
 import json
 import math
-import random
 import sys
 from pathlib import Path
 
@@ -15,10 +14,11 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 PUBLIC = ROOT / "public/assets/hollow-kingdom"
 FINAL = PUBLIC / "art-library/creatures/blackwater-wyrm.glb"
-EVIDENCE = ROOT / "docs/assets/art-library/creatures"
+EVIDENCE = ROOT / "docs/assets/creature-recovery/wyrm"
 sys.path[:0] = [str(HERE), str(HERE.parent.parent / "chapter-one")]
 import drake
-from surfaces import linear, materials, mix, skin_color
+from surfaces import linear, materials, mix
+from blackwater_anatomy import body as anatomical_body, dorsal_hull, hide_pigment, warp_skull
 
 TAU = math.tau
 
@@ -94,35 +94,6 @@ class Sculpt:
         self.face(reversed(loops[0]), material)
         self.face(loops[-1], material)
 
-    def plate(self, center, normal, direction, width, length, lift, weight, seed, tone=None):
-        # Individual low-domed, interlocking osteoderms with a thick bevel and
-        # an asymmetric posterior point. Their facets catch light as the rig moves.
-        center, n, along = Vector(center), Vector(normal).normalized(), Vector(direction)
-        along = (along - n * along.dot(n)).normalized()
-        across = along.cross(n).normalized()
-        rng = random.Random(seed)
-        tint = tone or (100 + rng.randrange(-10, 10), 111 + rng.randrange(-8, 8), 93 + rng.randrange(-7, 7))
-        perimeter = [(-.62, -.87), (.14, -.99), (.75, -.76), (1, -.22),
-                     (.80, .41), (.23, 1.08), (-.18, .91), (-.83, .47), (-1, -.18)]
-        loops = []
-        for size, relief, color in [(1, -.13, mix(tint, (31, 38, 33), .70)), (.91, .18, tint),
-                                     (.60, .60, mix(tint, (185, 171, 133), .29))]:
-            row = []
-            for u, v in perimeter:
-                offset = across * (u * width * size) + along * (v * length * size)
-                height = (relief + .10 * (1 - abs(u)) - .23 * v) * lift
-                row.append(self.vertex(center + offset + n * height, weight, linear(color)))
-            if loops:
-                for k in range(len(row)):
-                    j = (k + 1) % len(row)
-                    self.face((loops[-1][k], loops[-1][j], row[j], row[k]), "Shield", n)
-            loops.append(row)
-        peak = self.vertex(center + n * lift + along * (.20 * length), weight,
-                           linear(mix(tint, (200, 181, 138), .34)))
-        for k in range(len(loops[-1])):
-            self.face((loops[-1][k], loops[-1][(k + 1) % len(loops[-1])], peak), "Shield", n)
-
-
 def assign_weights(obj, weights):
     for group in list(obj.vertex_groups):
         obj.vertex_groups.remove(group)
@@ -140,45 +111,6 @@ def use(obj):
     bpy.context.view_layer.objects.active = obj
 
 
-def original_limbs(src, base, details):
-    # Copy the source's anatomical islands, excluding its separate head/jaw,
-    # armour and frills. The body and its four limbs become one sculpted skin.
-    vertices = src.data.vertices
-    islands = list(range(len(vertices)))
-
-    def root(i):
-        while i != islands[i]:
-            islands[i] = islands[islands[i]]
-            i = islands[i]
-        return i
-    for edge in src.data.edges:
-        a, b = edge.vertices
-        islands[root(a)] = root(b)
-    forward = {}
-    for v in vertices:
-        key = root(v.index)
-        forward[key] = min(v.co.y, forward.get(key, 100))
-    remap = {}
-    for face in src.data.polygons:
-        ids = face.vertices
-        name = src.data.materials[face.material_index].name
-        if name == "Claw":
-            target, surface = details, "Horn"
-        elif name in ("Hide", "Belly") and forward[root(ids[0])] > -1.20:
-            target, surface = base, "Hide"
-        else:
-            continue
-        loop = []
-        for i in ids:
-            if i not in remap:
-                v = vertices[i]
-                weights = {src.vertex_groups[g.group].name: g.weight for g in v.groups if g.weight > 0}
-                color = (85, 77, 61) if name == "Claw" else (120, 127, 106)
-                remap[i] = target.vertex(v.co, weights, linear(color))
-            loop.append(remap[i])
-        target.face(loop, surface)
-
-
 def skull(base):
     # Non-circular skull sections form a heavy lateral orbit, flattened nose,
     # raised nasal bridge and a broad, nearly horizontal roof of the mouth.
@@ -186,7 +118,8 @@ def skull(base):
             (-1.09, 1.38, .242, .194, .113), (-1.20, 1.385, .246, .173, .102),
             (-1.27, 1.38, .204, .147, .079), (-1.38, 1.38, .162, .102, .064),
             (-1.49, 1.373, .142, .083, .046), (-1.59, 1.37, .144, .094, .041),
-            (-1.658, 1.375, .116, .079, .038), (-1.682, 1.372, .072, .055, .031)]
+            (-1.658, 1.375, .116, .079, .038), (-1.677, 1.371, .083, .051, .043),
+            (-1.704, 1.35, .043, .036, .041), (-1.720, 1.326, .012, .014, .016)]
     profile = [(0, 1), (.48, .96), (.75, .72), (.91, .40), (1, .13), (.97, -.53),
                (.77, -.93), (.37, -.99), (0, -1)]
     profile += [(-u, v) for u, v in reversed(profile[1:-1])]
@@ -247,7 +180,7 @@ def smooth_anatomy(base, rig, materials):
     for attr in list(data.color_attributes):
         data.color_attributes.remove(attr)
     paint = data.color_attributes.new(name="Pigment", type="FLOAT_COLOR", domain="POINT")
-    paint.data.foreach_set("color", [c for v in data.vertices for c in (*skin_color(v.co), 1)])
+    paint.data.foreach_set("color", [c for v in data.vertices for c in (*hide_pigment(v.co), 1)])
     for uv in list(data.uv_layers):
         data.uv_layers.remove(uv)
     layer = data.uv_layers.new(name="Metre-scale relief")
@@ -272,65 +205,80 @@ def ridge(g, pts, radii, bone, tone, surface="Shield", rings=9):
 
 
 def armor(g, shell):
-    # Attach the roots to the finished continuous skin and angle the plates
-    # along its local tangent plane. This keeps them seated on the curved ribs.
-    def attach(start, ray, size, direction, bone, seed, tone=None):
-        loc, n, _, _ = shell.ray_cast(Vector(start), Vector(ray), 4)
-        if loc is not None:
-            g.plate(loc + n * .003, n, direction, *size, bone, seed, tone)
-        return loc
+    # Cast each shield vertex back onto the deformed hull. The edge submerges
+    # in hide and the central keel follows its curvature. A single planar cap
+    # floats over small radii such as the bridge of the nose and the shin.
+    def attached(origin, ray, width, length, rise, along, joint, colour):
+        ray = Vector(ray).normalized()
+        p,n,_,_ = shell.ray_cast(Vector(origin),ray,3)
+        if p is None:
+            return
+        along = Vector(along)
+        along = (along - along.dot(n)*n).normalized()
+        across = along.cross(n).normalized()
+        outline = [(-.40,-1),(.39,-.97),(.83,-.56),(1,-.14),(.77,.39),
+                   (.22,1.02),(-.17,.84),(-.59,.49),(-.93,.11),(-.85,-.49)]
+        rings = []
+        for spread,height,shade in [(1,-.005,.69),(.86,.13*rise,.91),(.46,.64*rise,1.03),(.025,rise,1.10)]:
+            row=[]
+            for u,v in outline:
+                pos=p + along*(v*length*spread) + across*(u*width*spread)
+                hit,normal,_,_= shell.ray_cast(pos+n*.21,-n,.47)
+                if hit is None or (hit-pos).length > .13:
+                    hit,normal=pos-n*.021,n
+                row.append(g.vertex(hit+normal*height,joint,linear(tuple(a*shade for a in colour))))
+            if rings:
+                for k in range(len(row)):
+                    j=(k+1)%len(row)
+                    g.face((rings[-1][k],rings[-1][j],row[j],row[k]),"Shield",n)
+            rings.append(row)
+        g.face(row,"Shield",n)
 
-    bands = [(-.87, .124, .105, "Neck"), (-.67, .149, .115, "Neck"),
-             (-.46, .177, .137, "Chest"), (-.23, .170, .14, "Chest"),
-             (.014, .18, .137, "Chest"), (.25, .177, .14, "Root"), (.46, .154, .12, "Root"),
-             (.68, .124, .115, "Tail1"), (.88, .103, .107, "Tail1"), (1.07, .091, .099, "Tail2"),
-             (1.25, .080, .098, "Tail2"), (1.44, .070, .096, "Tail3"),
-             (1.62, .064, .08, "Tail3"), (1.79, .054, .08, "Tail3"),
-             (1.95, .043, .074, "Tail4"), (2.09, .036, .07, "Tail4"),
-             (2.23, .032, .065, "Tail4"), (2.36, .026, .062, "Tail4"), (2.48, .02, .059, "Tail4")]
-    for i, (y, w, l, bone) in enumerate(bands):
-        cx = max(0, .114 * (y - 1))
-        hit = attach((cx, y, 2.1), (0, 0, -1), (w, l, .039 + .19 * w), (0, 1, .1), bone, i)
-        if hit is None:
-            continue
-        # Paired, backswept scutes. The dorsal row narrows into a toothed keel.
-        for sign in (-1, 1):
-            sway = math.sin(i * 2.1 + sign) * .014
-            s = .84 if i % 3 else .95
-            pos = hit + Vector((sign * w * .42, -.056, .012))
-            crest = (.055 + .72 * w) * s
-            g.branch([pos, pos + Vector((sign * w * .14, .034, crest * .48)),
-                      pos + Vector((sign * w * .36, .098, crest * .92)),
-                      pos + Vector((sign * w * .40 + sway, .15 * s, crest))],
-                     [(.47 * w, .084 * s), (.39 * w, .061 * s), (.13 * w, .026 * s), (.002, .003)],
-                     (1, 0, 0), bone, "Shield",
-                     [(59, 69, 60), (89, 98, 79), (135, 139, 107), (170, 161, 122)], 9)
-            if i < 10:
-                for row in (0, 1):
-                    offset = w * (1.11 + row * .49) * sign
-                    ray = Vector((-sign * (.50 + .48 * row), 0, -.84)).normalized()
-                    start = Vector((cx + offset, y + l * (.28 + .46 * row), hit.z - .095 - row * .09)) - ray
-                    attach(start, ray, (w * (.74 - .10 * row), l * .91, .036),
-                           (sign * .19, 1, -.28), bone, 40 + i * 7 + row,
-                           (101, 112, 93) if row == 0 else (114, 119, 94))
-    # Low cranial shields form a connected surface running outward from the
-    # nasal bridge, with asymmetry in the outer cheek corners.
-    for i, (y, w, l) in enumerate([(-1.61, .055, .049), (-1.534, .070, .058),
-                                    (-1.445, .081, .060), (-1.352, .095, .063),
-                                    (-1.252, .104, .070), (-1.14, .118, .073), (-1.015, .115, .076)]):
-        attach((0, y, 2.12), (0, 0, -1), (w, l, .019 + .0015 * i), (0, 1, .16), "Head", i,
-               (121, 126, 102))
-        for sign in (-1, 1):
-            attach((sign * (w + .028), y + .018, 2.12), (0, 0, -1),
-                   (w * .62, l * .82, .018), (sign * .31, 1, -.15), "Head", i + 17,
-                   (103, 113, 93))
+    # Crown and premaxillary shields wrap over the nasal bridge. The lateral
+    # face remains bare at the eye and carries an irregular dark mask.
+    for y,w,l,h in [(-1.753,.116,.092,.014),(-1.623,.134,.109,.023),
+                      (-1.478,.147,.118,.029),(-1.325,.164,.127,.036),
+                      (-1.17,.159,.133,.023)]:
+        attached((0,y,2.1),(0,0,-1),w,l,h,(0,-1,.0),"Head",(94,113,103))
     for sign in (-1, 1):
-        for i, (y, z, size) in enumerate([(-1.49, 1.37, .036), (-1.424, 1.374, .04),
-                                          (-1.35, 1.38, .044), (-1.28, 1.378, .048),
-                                          (-1.209, 1.355, .059), (-1.112, 1.365, .068),
-                                          (-1.03, 1.40, .057)]):
-            attach((sign * .7, y, z), (-sign, 0, 0), (size * .71, size, .01 + size * .12),
-                   (0, 1, .17), "Head", i, (122, 124, 96))
+        for x,y,w,l,tilt in [(.118,-1.735,.056,.071,.14),(.148,-1.61,.073,.084,.23),
+                               (.178,-1.478,.082,.10,.34),(.202,-1.355,.079,.102,.43)]:
+            ray=Vector((-sign*.50,0,-1)).normalized()
+            attached(Vector((sign*x,y,1.38))-ray,ray,w,l,.018,
+                     (sign*tilt,.85,-.18),"Head",(80,100,95))
+        # Increasing cheek shields follow the direction of the jaw hinge,
+        # with the last shield rising toward the crown.
+        for y,z,w,l in [(-1.59,1.33,.027,.069),(-1.47,1.336,.034,.087),
+                         (-1.32,1.345,.047,.097),(-1.16,1.365,.057,.108)]:
+            attached((sign*.93,y,z),(-sign,0,0),w,l,.013,(0,1,.27),"Head",(74,89,86))
+        # Loose shoulder chevrons become sparser over the lumbar tuck.
+        for y,z,w,l,bone in [
+            (-.61,1.25,.071,.102,"Chest"),(-.5,1.19,.090,.137,"Chest"),
+            (-.36,1.17,.098,.145,"Chest"),(-.18,1.14,.084,.122,"Chest"),
+            (-.01,1.10,.063,.106,"Chest"),(-.455,1.028,.062,.110,"Chest"),
+            (-.29,1.0,.069,.126,"Chest"),(-.12,.984,.055,.102,"Chest"),
+            (.38,1.045,.084,.122,"Root"),(.525,1.02,.070,.103,"Root")]:
+            ray=Vector((-sign,0,-.42)).normalized()
+            attached(Vector((0,y,z))-ray,ray,w,l,.020,(sign*.25,1,-.38),bone,(78,101,94))
+        # Broad keratin scales cover the knee and ankle; narrowing tendon
+        # plates visibly connect upper and lower leg without rigid cuffs.
+        side="R" if sign>0 else "L"
+        for y,z,w,l,label,d in [
+            (-.34,.774,.075,.14,"ForeUpper",-.31),(-.27,.628,.063,.108,"ForeUpper",-.22),
+            (-.233,.526,.070,.077,"ForeLower",.37),(-.33,.392,.047,.105,"ForeLower",.58),
+            (-.416,.283,.036,.088,"ForeLower",.56),(-.527,.177,.041,.053,"ForeFoot",.72),
+            (.293,.793,.092,.163,"HindUpper",.48),(.215,.649,.077,.111,"HindUpper",.43),
+            (.151,.553,.071,.078,"HindLower",-.25),(.306,.399,.046,.109,"HindLower",-.72),
+            (.470,.273,.034,.096,"HindLower",-.71),(.61,.171,.037,.056,"HindFoot",.75)]:
+            attached((sign*1.5,y,z),(-sign,0,0),w,l,.013,(0,d,1),
+                     label+"."+side,(71,86,83))
+    # A sequence of ventral scutes frames the throat and the lighter belly.
+    # Direct ray casting keeps each scale tight through the steep gular curve.
+    for y,width,length,joint in [(-.89,.103,.067,"Neck"),(-.80,.129,.072,"Neck"),
+                                  (-.70,.149,.080,"Neck"),(-.60,.174,.092,"Chest"),
+                                  (-.50,.185,.100,"Chest"),(-.39,.183,.103,"Chest"),
+                                  (-.26,.156,.096,"Chest"),(-.13,.139,.103,"Chest")]:
+        attached((0,y,-.4),(0,0,1),width,length,.014,(0,1,-.32),joint,(159,135,105))
 
 
 def head(g):
@@ -338,39 +286,36 @@ def head(g):
         def v(x, y, z):
             return Vector((x * sign, y, z))
 
-        # Swept growth rings alternate between weathered edges and dark recesses.
-        # The left horn ends in a smaller, bluntly chipped tip.
-        def curve(t):
-            return v(.164 + .265 * math.sin(math.pi * t * .76), -1.044 + .49 * t,
-                     1.493 + .36 * t + .087 * math.sin(math.pi * t))
-        end = .96 if sign < 0 else 1
+        # The keratin crown has a broad blade root, a recurved inner edge
+        # and a chipped left point. Growth marks taper out along the cutting edge.
         stations = [0.]
-        for j in range(1, 11):
-            stations.extend([j * .076 - .016, j * .076, j * .076 + .017])
-        stations += [.84, .90, end]
-        p, sizes, colors = [], [], []
-        for i, t in enumerate(stations):
-            ring = .009 * (1 - t) if i != 0 and i % 3 == 2 else 0
-            radius = .118 * (1 - t) ** .83 + (.004 if sign < 0 else .0015) + ring
-            p.append(curve(t))
-            sizes.append((radius, radius * (.82 + .08 * math.cos(t * math.pi))))
-            color = mix((68, 63, 51), (205, 190, 146), t ** .7)
-            colors.append(mix(color, (192, 183, 144), .22 * (1 - t)) if ring else color)
-        g.branch(p, sizes, (1, 0, 0), "Head", "Horn", colors, 17, .048)
-        for i, (y, z, length) in enumerate([(-1.08, 1.455, .19), (-1.045, 1.39, .175),
-                                             (-.994, 1.34, .124)]):
-            start = v(.203, y, z)
-            g.branch([start, start + v(.062, .034, .014), start + v(length * .78, .118, .048),
-                      start + v(length, .177, .061)],
-                     [(.060, .064), (.049, .054), (.018, .021), (.002, .003)],
-                     (0, 0, 1), "Head", "Horn",
-                     [(74, 75, 60), (100, 103, 81), (143, 140, 109), (174, 159, 123)], 11)
+        for j in range(1, 12):
+            t = j*.071
+            stations.extend([t-.016,t,t+.015])
+        stations += [.86,.92,.982 if sign < 0 else 1.]
+        p,sizes,colors = [],[],[]
+        for i,t in enumerate(stations):
+            p.append(v(.172 + .255*math.sin(math.pi*.62*t) + .243*t**2.4,
+                       -1.105+.79*t,
+                       1.484+.235*math.sin(math.pi*1.08*t)+.50*t**3.35))
+            ring = .008*(1-t) if i and i%3==2 else 0
+            width = .094*(1-t)**.96 + ring + .002
+            depth = .133*(1-t)**.94 + ring + .001
+            sizes.append((width,depth))
+            color = mix((28,39,44),(196,171,115),t**1.20)
+            colors.append(mix(color,(173,144,95), .21*(1-t) if ring else 0))
+        g.branch(p,sizes,(1,0,0),"Head","Horn",colors,19,.041)
+        for i,(y,z,length,drop) in enumerate([(-1.093,1.43,.40,.012),(-1.08,1.374,.30,-.055)]):
+            start=v(.209,y,z)
+            g.branch([start,start+v(.077,.059,.010),start+v(.144,length*.57,drop),
+                      start+v(.15,length,drop+.018)],[(.076,.069),(.063,.052),(.029,.024),(.002,.002)],
+                     (0,0,1),"Head","Horn",[(39,55,58),(68,83,80),(102,110,94),(161,148,108)],11)
 
         # A recessed almond-shaped eye. The lid sits forward of the glossy
         # cornea. A narrow slit and shadowed outer limbus stay legible at distance.
-        center = v(.223, -1.207, 1.448)
-        eye_n = v(.94, -.22, .24).normalized()
-        horizontal = v(.23, 1, .13).normalized()
+        center = v(.219, -1.237, 1.463)
+        eye_n = v(.74, -.62, .29).normalized()
+        horizontal = v(.63, .77, .154).normalized()
         vertical = eye_n.cross(horizontal).normalized()
         if vertical.z < 0:
             vertical.negate()
@@ -390,21 +335,26 @@ def head(g):
                         g.face((loops[-1][j], loops[-1][n], row[n], row[j]), "Eye", eye_n)
                 loops.append(row)
             g.face(loops[-1], "Eye", eye_n)
-        lens(center + eye_n * .009, .064, .029, .022,
+        lens(center + eye_n * .004, .089, .040, .013,
+             [(39,52,52), (29,33,31), (21,26,27), (20,24,26), (20,24,26)])
+        lens(center + eye_n * .015, .066, .027, .016,
              [(23, 27, 19), (61, 57, 34), (208, 148, 58), (235, 178, 73), (225, 161, 55)])
-        lens(center + eye_n * .029, .0067, .018, .003,
+        lens(center + eye_n * .030, .0074, .019, .003,
              [(76, 60, 28), (29, 27, 18), (18, 22, 16), (16, 23, 18), (16, 23, 18)])
         for up, depth in ((1, .03), (-1, .023)):
             pts, rad = [], []
             for j in range(11):
                 t = j / 10
                 pts.append(center + horizontal * ((t - .5) * .155)
-                           + vertical * (up * depth * math.sin(t * math.pi)) + eye_n * .013)
+                           + vertical * (up * depth * math.sin(t * math.pi)) + eye_n * .014)
                 rad.append(.004 + (.011 if up > 0 else .007) * math.sin(t * math.pi))
-            ridge(g, pts, rad, "Head", (79, 87, 68))
-        ridge(g, [v(.141, -1.375, 1.453), v(.196, -1.281, 1.487),
-                  v(.229, -1.206, 1.505), v(.219, -1.132, 1.522), v(.179, -1.047, 1.526)],
-              [.005, .021, .032, .037, .013], "Head", (119, 126, 100))
+            ridge(g, pts, rad, "Head", (66, 82, 76))
+        # Brow is darkest along the eye, with a worn edge and temple.
+        g.branch([v(.13,-1.401,1.445),v(.179,-1.326,1.467),v(.224,-1.235,1.504),
+                  v(.234,-1.146,1.529),v(.182,-1.056,1.548)],
+                 [(.006,.009),(.019,.023),(.026,.026),(.039,.037),(.018,.019)],
+                 (1,0,0),"Head","Shield",[(64,83,79),(82,103,91),(90,105,91),
+                                        (103,111,87),(77,91,79)],12)
         # Elliptical, inward-dished nostril with a ridged upper lip.
         nostril = v(.112, -1.609, 1.417)
         n = v(.68, -.30, .68).normalized()
@@ -435,8 +385,8 @@ def head(g):
             width = .075 + .12 * math.sin(t * math.pi * .42) + .014 * math.sin(2 * math.pi * t)
             z = 1.339 - .044 * t + .004 * math.sin(8 * t)
             gum.append(v(width, y, z))
-            length = .029 + .035 * math.sin(i * 1.17)**2
-            length += .038 if i in (2, 7) else 0
+            length = .022 + .029 * math.sin(i * 1.17)**2
+            length += .057 if i == 2 else .029 if i == 7 else 0
             r = .009 + length * .10
             for lower in (False, True) if i % 3 != 1 else (False,):
                 h = length * (.65 if lower else -1)
@@ -504,8 +454,8 @@ def gills(g):
     for sign, side in ((-1, "L"), (1, "R")):
         joint = f"Gill.{side}"
         base = Vector((sign * .145, -.977, 1.324))
-        tips = [(.301, -.653, 1.62), (.395, -.589, 1.53), (.446, -.543, 1.404),
-              (.452, -.534, 1.279), (.394, -.584, 1.179), (.296, -.661, 1.112), (.204, -.768, 1.126)]
+        tips = [(.385, -.550, 1.51), (.530, -.407, 1.44), (.582, -.382, 1.31),
+              (.543, -.491, 1.195), (.409, -.614, 1.092), (.283, -.725, 1.055)]
         ribs = [Vector((sign * x, y, z)) for x, y, z in tips]
         n = Vector((sign * .7, -.65, -.13))
         for k, (a, b) in enumerate(zip(ribs, ribs[1:])):
@@ -540,22 +490,28 @@ def gills(g):
 
 def produce():
     bpy.ops.wm.read_factory_settings(use_empty=True)
-    palette = drake.make_materials()
     rig = drake.skeleton()
-    old = drake.anatomy(rig, palette)
     base, trim = Sculpt(), Sculpt()
-    original_limbs(old, base, trim)
-    bpy.data.objects.remove(old, do_unlink=True)
     skull(base)
+    warp_skull(base.points)
+    anatomical_body(base, trim)
     mat = materials()
     _, shell = smooth_anatomy(base, rig, mat)
+    dorsal_hull(trim, shell)
     armor(trim, shell)
-    trim.finish("02 · osteoderms and dorsal keel", rig, mat)
+    trim.finish("02 · sail, ray supports, claws and shields", rig, mat)
     face = Sculpt()
     head(face)
+    warp_skull(face.points)
+    # Lift the distal mandible in rest position. The inherited windup can
+    # still open wide; the idle loses its permanent tooth-baring smile.
+    for point, weights in zip(face.points, face.weights):
+        forward = min(1, max(0, (-point.y-1.08)/.70))
+        point.z += weights.get("Jaw", 0) * .031 * forward
     face.finish("03 · horns, face and mandible", rig, mat)
     fan = Sculpt()
     gills(fan)
+    warp_skull(fan.points)
     fan.finish("04 · ribbed gill fans", rig, mat)
     drake.animate(rig)
     rig.animation_data.action = bpy.data.actions["Idle"]
@@ -633,8 +589,11 @@ def export_and_check():
     old_record = drake.round_trip(PUBLIC / "chapter-one/drake.glb")
     # The existing joint-level acceptance checks replay every clip and verify
     # the two windup-to-strike handoffs. Also compare scale and kinematics.
-    for k, value in record["restSizeMetres"].items():
-        assert abs(value - old_record["restSizeMetres"][k]) < .075, (k, value, old_record["restSizeMetres"][k])
+    # The fin, jaw and tail add intentional length/height. Keep the scale
+    # and quadruped footprint within the existing encounter dimensions.
+    assert 1.23 < record["restSizeMetres"]["width"] < 1.86
+    assert 1.65 < record["restSizeMetres"]["height"] < 2.32
+    assert 4.20 < record["restSizeMetres"]["length"] < 4.85
     assert record["clips"] == old_record["clips"]
     record.update(asset="Blackwater Wyrm", source="tools/hollow-kingdom/art-library/creatures/blackwater.py")
     record["baselineSizeMetres"] = old_record["restSizeMetres"]

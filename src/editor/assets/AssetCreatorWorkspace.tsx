@@ -23,6 +23,7 @@ import {
 	upsertAssetCreatorEntry,
 	ZERO_ASSET_VECTOR,
 } from "../../data/assetCreator";
+import { editorUuid } from "../../lib/editorUuid";
 import {
 	listThreeVisualAssets,
 	type ThreeVisualAssetDefinition,
@@ -108,7 +109,7 @@ const STANDARD_EFFECTS: AssetCreatorEffect[] = [
 ];
 
 function newId(kind: string) {
-	return `creator-${kind}-${crypto.randomUUID()}`;
+	return `creator-${kind}-${editorUuid()}`;
 }
 
 function isDirty<T>(base: T | undefined, edit: T | undefined) {

@@ -21187,7 +21187,7 @@
 			"widthTiles": 1,
 			"heightTiles": 1,
 			"blocksMovement": true,
-			"threeVisual": { "mode": "asset", "assetId": "mere-horse" },
+			"threeVisual": { "mode": "asset", "assetId": "mere-road-mare" },
 			"defaultInteraction": {
 				"type": "object_behaviour",
 				"activationMode": "on_interact",
@@ -21410,7 +21410,7 @@
 			},
 			"threeVisual": {
 				"mode": "asset",
-				"assetId": "chapter-mere-drake",
+				"assetId": "chapter-blackwater-wyrm",
 				"scale": 0.56
 			}
 		},
@@ -21501,7 +21501,7 @@
 					}
 				]
 			},
-			"threeVisual": { "mode": "asset", "assetId": "chapter-mere-drake" }
+			"threeVisual": { "mode": "asset", "assetId": "chapter-blackwater-wyrm" }
 		}
 	],
 	"items": [

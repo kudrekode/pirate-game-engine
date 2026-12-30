@@ -1,4 +1,5 @@
 import { useMemo, useRef } from "react";
+import { editorUuid } from "../../lib/editorUuid";
 import { listThreeVisualAssets } from "../../runtime/three/threeVisualAssetRegistry";
 import { useProjectStore } from "../../store/useProjectStore";
 import type { GameArea, GameProject, ObjectInstance } from "../../types/game";
@@ -38,7 +39,7 @@ function foliageInstance(
 	const x = Math.round(point.x);
 	const y = Math.round(point.y);
 	return {
-		id: `foliage_${crypto.randomUUID()}`,
+		id: `foliage_${editorUuid()}`,
 		areaId,
 		objectDefinitionId: definitionId,
 		x: x || 0,
@@ -190,7 +191,7 @@ export function useMapFoliageBrush(
 		strokeRef.current = undefined;
 		if (!commit || !stroke || (!stroke.planted.size && !stroke.erased.size))
 			return;
-		const groupId = `foliage_group_${crypto.randomUUID()}`;
+		const groupId = `foliage_group_${editorUuid()}`;
 		useProjectStore.getState().updateProject((draft) => {
 			const target = draft.areas.find((entry) => entry.id === stroke.areaId);
 			if (!target) return;

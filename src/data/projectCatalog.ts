@@ -1,3 +1,4 @@
+import { editorUuid } from "../lib/editorUuid";
 import {
 	GAME_SAVE_PREFIX,
 	type GameSaveStorage,
@@ -147,7 +148,7 @@ export function createProjectRecord(
 	legacySaveId?: string,
 ): ProjectRecord & { saved: string } {
 	return {
-		id: crypto.randomUUID(),
+		id: editorUuid(),
 		name: project.metadata.name,
 		version: project.metadata.version,
 		modifiedAt: new Date().toISOString(),

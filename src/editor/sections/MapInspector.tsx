@@ -5,6 +5,7 @@ import {
 	getTerrainPreset,
 	structurePresets,
 } from "../../data/mapVisuals";
+import { editorUuid } from "../../lib/editorUuid";
 import { useProjectStore } from "../../store/useProjectStore";
 import type {
 	EventBlock,
@@ -452,7 +453,7 @@ export function MapInspector({
 								: updateSelectedInteraction(next)
 					}
 					onCreateItem={(name) => {
-						const id = `item_${crypto.randomUUID()}`;
+						const id = `item_${editorUuid()}`;
 						updateProject((draft) => {
 							draft.items.push({ id, name, category: "misc", stackable: true });
 						});

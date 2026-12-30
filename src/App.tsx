@@ -839,6 +839,8 @@ export default function App() {
 								migrateProject(next),
 								`Created ${next.metadata.name}.`,
 							);
+							if (selected === "harbour" || selected === "beacon")
+								setEditorView("3d");
 						}}
 					/>
 				)}

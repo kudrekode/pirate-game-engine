@@ -513,7 +513,7 @@ def face_detail(rig, mat, body):
         p.finish(name, rig, mat[key])
 
 
-def saddler(rig, mat):
+def saddler(rig, mat, reins=True):
     pouch, trim, brass = Piece(), Piece(), Piece()
     for sign in (-1, 1):
         def v(x, y, z): return Vector((x * sign, y, z))
@@ -550,6 +550,8 @@ def saddler(rig, mat):
         trim.tube([v(.323, -.181, 1.362), v(.348, -.164, 1.298), v(.359, -.127, 1.222),
                    v(.363, -.073, 1.163), v(.359, .030, 1.155), v(.347, .158, 1.188)],
                   [.002, .0034, .0037, .0037, .0035, .001], "Body", axis=(1, 0, 0), sides=8)
+        if not reins:
+            continue
         # A sagging leather span climbs to the existing hand contact. The loose
         # end returns to the pommel along a smooth, flattening loop.
         controls = [(.108, -1.272, 1.507), (.165, -1.061, 1.468), (.195, -.801, 1.509),
@@ -743,8 +745,5 @@ def check_published_file():
 
 
 if __name__ == "__main__":
-    if "--check-only" not in sys.argv:
-        if "--export-only" not in sys.argv:
-            author()
-        export_saved_source()
-    check_published_file()
+    import road_mare
+    road_mare.main(sys.argv)

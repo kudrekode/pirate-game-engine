@@ -97,7 +97,7 @@ export function ProjectsScreen({
 						<span className="project-card-content">
 							<strong>New Project</strong>
 							<span className="project-card-details">
-								Start from a blank world or the feature demo
+								Choose a blank world, a starter or a playable demo
 							</span>
 						</span>
 					</Button>

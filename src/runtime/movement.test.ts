@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { createTerrainSurfaceSampler } from "../data/terrainSurface";
 import type { GameArea, PlayerConfig } from "../types/game";
 import {
 	findDismountTile,
@@ -49,6 +50,25 @@ function makeArea(patch: Partial<GameArea> = {}): GameArea {
 }
 
 describe("resolveMovementAt", () => {
+	it("keeps indexed walking and sailing identical on sparse, shuffled and duplicate cells", () => {
+		const area = makeArea({
+			terrainTiles: [
+				{ x: 1, y: 1, tileId: "water" },
+				{ x: 0, y: 1, tileId: "grass" },
+				{ x: 1, y: 1, tileId: "grass" },
+				{ x: 0, y: 0, tileId: "water" },
+			],
+		});
+		const terrainAt = createTerrainSurfaceSampler(area).getMovementTile;
+		for (const activeVehicle of [undefined, boat]) {
+			for (const x of [0, 1])
+				for (const y of [0, 1]) {
+					expect(
+						resolveMovementAt(area, x, y, player, { activeVehicle, terrainAt }),
+					).toEqual(resolveMovementAt(area, x, y, player, { activeVehicle }));
+				}
+		}
+	});
 	it("allows walkable terrain", () => {
 		expect(resolveMovementAt(makeArea(), 0, 0, player).canMove).toBe(true);
 	});

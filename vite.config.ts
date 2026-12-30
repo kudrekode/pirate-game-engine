@@ -6,7 +6,10 @@ import { gameCharacterImportPlugin } from "./tools/blender-character/game-charac
 
 export default defineConfig({
 	resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
-	optimizeDeps: { include: ["three/examples/jsm/loaders/GLTFLoader.js"] },
+	optimizeDeps: {
+		entries: ["index.html"],
+		include: ["three/examples/jsm/loaders/GLTFLoader.js"],
+	},
 	server: { watch: { ignored: ["**/public/assets/project-characters/**"] } },
 	plugins: [react(), tailwindcss(), gameCharacterImportPlugin()],
 });

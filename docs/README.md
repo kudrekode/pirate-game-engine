@@ -4,6 +4,7 @@ Start with the current guides before planning new features. Audits and milestone
 
 ## Current guides
 
+- [Tester preview, starter API and playable relay](TESTER_PREVIEW.md)
 - [Project overview and setup](../README.md)
 - [Roadmap](../ROADMAP.md)
 - [Agent routing and validation](../AGENTS.md)
@@ -23,6 +24,8 @@ Architecture rationale and tradeoffs.
 ## Audits
 
 Dated capability, architecture and authoring reviews. Check subsequent reports and current source before treating recommendations as outstanding work.
+
+- [First external tester preview, engineering review and verification](audits/EXTERNAL_TESTER_PREVIEW.md)
 
 - [Character Animation Capability Audit](audits/CHARACTER_ANIMATION_CAPABILITY_AUDIT.md)
 - [Dialogue graph V1: source contract audit](audits/DIALOGUE_GRAPH_SCHEMA_AUDIT.md)

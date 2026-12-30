@@ -1,3 +1,4 @@
+import { editorUuid } from "../../lib/editorUuid";
 import type {
 	CinematicCue,
 	CinematicSequence,
@@ -5,7 +6,7 @@ import type {
 } from "../../types/game";
 
 export function cinematicId(kind: "shot" | "cue") {
-	return `${kind}-${crypto.randomUUID()}`;
+	return `${kind}-${editorUuid()}`;
 }
 
 export function getShotStart(sequence: CinematicSequence, index: number) {

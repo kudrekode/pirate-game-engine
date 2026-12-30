@@ -9,6 +9,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { Button, RangeInput } from "@/components/ui/control";
+import { editorUuid } from "../../lib/editorUuid";
 import { getCinematicDuration } from "../../runtime/cinematicTimeline";
 import { sampleCinematicShot } from "../../runtime/three/cinematicCamera";
 import type { CinematicCue, CinematicSequence } from "../../types/game";
@@ -205,7 +206,7 @@ export function CinematicTracks({
 	}
 
 	function addCue(cue: CinematicCue) {
-		const newCue = { ...cue, id: `cinematic-cue-${crypto.randomUUID()}` };
+		const newCue = { ...cue, id: `cinematic-cue-${editorUuid()}` };
 		onChange({ ...sequence, cues: [...cues, newCue] });
 		setAddingAudio(false);
 		setCueSelection({ index: cues.length, id: newCue.id });

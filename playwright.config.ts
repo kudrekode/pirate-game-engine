@@ -20,10 +20,14 @@ export default defineConfig({
 		trace: "retain-on-failure",
 		viewport: { height: 1000, width: 1440 },
 	},
-	webServer: {
-		command: "npm run dev -- --host 127.0.0.1",
-		reuseExistingServer: !process.env.CI,
-		timeout: 120_000,
-		url: "http://127.0.0.1:5173",
-	},
+	webServer:
+		process.argv.includes("e2e/preview-kit.spec.ts") &&
+		process.argv.includes("@preview-kit")
+			? undefined
+			: {
+					command: "npm run dev -- --host 127.0.0.1",
+					reuseExistingServer: !process.env.CI,
+					timeout: 120_000,
+					url: "http://127.0.0.1:5173",
+				},
 });

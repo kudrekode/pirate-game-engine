@@ -8,6 +8,7 @@ import {
 } from "../../data/mapEntityTransform";
 import { migrateMapSceneAppearance } from "../../data/mapSceneAppearance";
 import { structurePresets } from "../../data/mapVisuals";
+import { editorUuid } from "../../lib/editorUuid";
 import { listThreeVisualAssets } from "../../runtime/three/threeVisualAssetRegistry";
 import { useProjectStore } from "../../store/useProjectStore";
 import type {
@@ -322,7 +323,7 @@ export function duplicateSceneSelection(selection: EditorSelection) {
 	const store = useProjectStore.getState();
 	const source = getSceneEntity(store.project, selection);
 	if (!source || source.scene?.locked) return;
-	const id = `${selection.type}_${crypto.randomUUID()}`;
+	const id = `${selection.type}_${editorUuid()}`;
 	store.updateProject((project) => {
 		const area = project.areas.find((entry) => entry.id === selection.areaId);
 		if (!area) return;

@@ -35,6 +35,7 @@ const RUNTIME_SCREEN_WIDTH = 640;
 const RUNTIME_SCREEN_HEIGHT = 480;
 
 type RuntimePanelProps = {
+	exitLabel?: string;
 	saveStorage?: GameSaveStorage;
 	initialMode?: "2d" | "3d";
 	project: GameProject;
@@ -66,7 +67,7 @@ export function RuntimePanel(props: RuntimePanelProps) {
 				<div className="runtime-toolbar">
 					<strong>{props.project.metadata.name}</strong>
 					<button type="button" onClick={props.onClose}>
-						Back to Edit
+						{props.exitLabel ?? "Back to Edit"}
 					</button>
 				</div>
 				<div className="runtime-entry">
@@ -76,7 +77,7 @@ export function RuntimePanel(props: RuntimePanelProps) {
 						<button
 							type="button"
 							onClick={() => {
-								setContinued(entry.save!);
+								setContinued(entry.save ?? undefined);
 								setEntry({ ...entry, choosing: false });
 							}}
 						>
@@ -123,6 +124,7 @@ function encounterStart(project: GameProject, area: GameArea | undefined) {
 
 function RuntimePlayPanel({
 	project,
+	exitLabel = "Back to Edit",
 	onClose,
 	onStoryDebug,
 	saveStorage,
@@ -424,7 +426,7 @@ function RuntimePlayPanel({
 						Save Game
 					</button>
 					<button onClick={onClose} type="button">
-						Back to Edit
+						{exitLabel}
 					</button>
 				</div>
 				<div className="runtime-save-status" role="status">

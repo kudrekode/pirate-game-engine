@@ -291,8 +291,10 @@ function forestLayout(project) {
 		{ near: 9, far: 37 },
 	);
 	let seed = 673;
-	const random = () =>
-		(seed = (Math.imul(1664525, seed) + 1013904223) >>> 0) / 2 ** 32;
+	const random = () => {
+		seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
+		return seed / 2 ** 32;
+	};
 	const clearings = [
 		[24, 64, 4],
 		[31, 56, 4],
@@ -452,7 +454,7 @@ function forestLayout(project) {
 		area,
 		"ashling",
 		"Hollowwood Ashling",
-		"chapter-mere-drake",
+		"chapter-blackwater-wyrm",
 		34,
 		15,
 		{
@@ -725,7 +727,7 @@ function hollowLayout(project) {
 		area,
 		"mere-wyrm",
 		"The Mere Wyrm",
-		"chapter-mere-drake",
+		"chapter-blackwater-wyrm",
 		19,
 		14,
 		{

@@ -46,6 +46,29 @@ const wyrm = {
 	threeVisual: { mode: "asset", assetId: "chapter-blackwater-wyrm" },
 };
 project.npcs.push(wyrm);
+const hound = {
+	...wyrm,
+	id: "fen-hound",
+	name: "Fen Hound",
+	defaultAttributes: {
+		...wyrm.defaultAttributes,
+		faction: "Marsh pack",
+		alignment: "hostile",
+	},
+	threeVisual: { mode: "asset", assetId: "mere-fen-hound" },
+};
+project.npcs.push(hound);
+village.npcs.push({
+	id: "hound-at-the-causeway",
+	npcDefinitionId: hound.id,
+	areaId: village.id,
+	x: 25,
+	y: 49,
+	facing: "down",
+	blocksMovement: true,
+	movementMode: "stationary",
+	attributes: { ...hound.defaultAttributes },
+});
 village.npcs.push({
 	id: "wyrm-on-the-bank",
 	npcDefinitionId: wyrm.id,

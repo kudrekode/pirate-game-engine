@@ -18,6 +18,8 @@ export type TerrainSurfaceSampler = {
 	getCellSurfaceY: (x: number, y: number) => number;
 	getCornerSurfaceY: (cornerX: number, cornerY: number) => number;
 	getTile: (x: number, y: number) => MapTile | undefined;
+	/** Movement uses the first authored tile for legacy duplicate coordinates. */
+	getMovementTile: (x: number, y: number) => MapTile | undefined;
 	getWaterSurfaceY: (x: number, y: number) => number;
 	sampleSmoothSurfaceY: (position: TerrainSurfacePosition) => number;
 	sampleSurfaceY: (
@@ -43,7 +45,12 @@ export function createTerrainSurfaceSampler(
 ): TerrainSurfaceSampler {
 	// One index per sampler lifetime. Geometry and camera probes repeatedly query
 	// these cells. Preserve the first authored surface for legacy duplicate cells.
-	type Cell = { tile?: MapTile; height?: number; offset?: number };
+	type Cell = {
+		tile?: MapTile;
+		firstTile?: MapTile;
+		height?: number;
+		offset?: number;
+	};
 	const rows = new Map<number, Map<number, Cell>>();
 	function ensureCell(x: number, y: number) {
 		let row = rows.get(y);
@@ -61,6 +68,7 @@ export function createTerrainSurfaceSampler(
 	for (const tile of area.terrainTiles) {
 		if (!isInBounds(area, tile.x, tile.y)) continue;
 		const cell = ensureCell(tile.x, tile.y);
+		if (cell.tile) cell.firstTile ??= cell.tile;
 		cell.tile = tile;
 		cell.offset ??= isTerrainWaterTileId(tile.tileId)
 			? TERRAIN_WATER_SURFACE_OFFSET
@@ -166,6 +174,10 @@ export function createTerrainSurfaceSampler(
 		getCellSurfaceY,
 		getCornerSurfaceY,
 		getTile,
+		getMovementTile: (x, y) => {
+			const cell = cellAt(x, y);
+			return cell?.firstTile ?? cell?.tile;
+		},
 		getWaterSurfaceY,
 		sampleSmoothSurfaceY,
 		sampleSurfaceY,

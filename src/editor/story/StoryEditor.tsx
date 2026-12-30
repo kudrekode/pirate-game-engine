@@ -1,6 +1,7 @@
 import { ArrowUpRight, Plus, Redo2, Undo2, Workflow } from "lucide-react";
 import { type KeyboardEvent, useEffect, useMemo, useState } from "react";
 import { Button, Input } from "@/components/ui/control";
+import { editorUuid } from "../../lib/editorUuid";
 import type { StoryDebugSnapshot } from "../../runtime/storyRuntime";
 import {
 	createStoryNode,
@@ -60,7 +61,7 @@ function editorMemory(projectContextId: string): EditorMemory {
 }
 
 function idFor(prefix: string) {
-	return `${prefix}-${globalThis.crypto.randomUUID()}`;
+	return `${prefix}-${editorUuid()}`;
 }
 
 type Props = {

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
 	createGameSave,
 	loadGameSave,
@@ -27,6 +27,24 @@ function setup() {
 }
 
 describe("project record boundaries", () => {
+	it("creates distinct project records on development origins without randomUUID", () => {
+		const { project } = setup();
+		vi.stubGlobal("crypto", {
+			getRandomValues: globalThis.crypto.getRandomValues.bind(
+				globalThis.crypto,
+			),
+		});
+		try {
+			const first = createProjectRecord(project).id;
+			expect(first).toMatch(
+				/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/,
+			);
+			expect(createProjectRecord(project).id).not.toBe(first);
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
+
 	it("keeps the edit time when committing a draft or saving without edits", () => {
 		const { project } = setup();
 		const saved = {

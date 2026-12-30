@@ -436,6 +436,7 @@ export function resolveTraversalFloor(
 	const cell = world.sampler.getTile(x, y);
 	const candidates: { height: number; surface?: string }[] = [];
 	const terrainMove = resolveMovementAt(area, x, y, project.player, {
+		terrainAt: world.sampler.getMovementTile,
 		ignoredObjectIds: world.profiledObjects,
 		activeVehicle,
 	});
@@ -540,6 +541,7 @@ function checkPosition(
 		{
 			ignoredObjectIds: world.profiledObjects,
 			walkableSurface: !!floor.surface,
+			terrainAt: world.sampler.getMovementTile,
 			activeVehicle,
 		},
 	);

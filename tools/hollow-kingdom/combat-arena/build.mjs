@@ -126,7 +126,7 @@ const trials = [
 		id: "wyrm",
 		name: "Wyrm trial",
 		actor: "The Bell Wyrm",
-		model: "chapter-mere-drake",
+		model: "chapter-blackwater-wyrm",
 		health: 150,
 		speed: 1.45,
 		y: 14,
